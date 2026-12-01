@@ -1,7 +1,7 @@
 // Crunching engine: pure functions, no DOM.
 // Currency = integer $k. Percentages = decimals. See CLAUDE.md section 3.
 
-export const ENGINE_VERSION = '1.2.0';
+export const ENGINE_VERSION = '1.3.0';
 
 // ---------------------------------------------------------------- PRNG
 export function mulberry32(seed) {
@@ -970,4 +970,213 @@ export function buildM2Question(seed, archetype, templateId, compound) {
   }
   return { templateId, id: templateId + (compound ? 'c' : ''), tag: T.tag, unit: T.unit, name: T.name, compound: !!compound,
     seed: ds.seed, archetype, prompt, anchors, answer, steps, company: { label: ds.quarters[7].label } };
+}
+
+// ---------------------------------------------------------------- Baseline Test (v1.3, CLAUDE.md section 7b)
+// Fixed 40-item diagnostic battery. Never touches M1/M2 levels, stages or gates.
+// Gap buckets on |Var %| (= (Actual - Budget) / |Budget|, from the DISPLAYED numbers). Values are drawn from the
+// inner range so the displayed gap is never near a bucket edge.
+export const BL_BUCKETS = [
+  { key: 'on_plan', label: 'On plan (<1%)', lo: 0, hi: 0.005, inner: [0, 0.003] },
+  { key: 'small', label: 'About 2-3%', lo: 0.02, hi: 0.03, inner: [0.022, 0.028] },
+  { key: 'medium', label: 'About 5-6%', lo: 0.05, hi: 0.06, inner: [0.052, 0.058] },
+  { key: 'large', label: 'About 10%', lo: 0.09, hi: 0.11, inner: [0.093, 0.107] },
+  { key: 'very_large', label: '15%+', lo: 0.15, hi: 0.18, inner: [0.155, 0.175] },
+];
+export const BL_LINES = {
+  revenue: { label: 'Revenue', cost: false }, grossProfit: { label: 'Gross Profit', cost: false },
+  opIncome: { label: 'Operating Income', cost: false }, totalOpex: { label: 'Total Opex (cost)', cost: true },
+  sm: { label: 'S&M (cost)', cost: true },
+};
+export const BL_TYPES = ['0a', '0b', '0c', '1'];
+export const BL_PER_TYPE = 5;
+export const BL_TIME_MS = { '0a': 5000, '0b': 8000, '0c': 8000, 1: 15000 }; // Block T answer timers
+export const BL_FLASH_MS = 15000; // Block T type-1 table flash
+export const BL_MIN_BUDGET = 300; // $k: smaller budgets make display rounding too coarse for the buckets
+export const BL_MATERIAL = 0.03;
+export const BL_CLEAR_BAND = [0.02, 0.04]; // type 1: re-roll if any line's |Var %| is in this band
+export const BL_SCAN_OPTS = [{ key: 'revenue', label: 'Revenue' }, { key: 'cogs', label: 'Cost of revenue' },
+  { key: 'opex', label: 'Opex' }, { key: 'none', label: 'No miss' }];
+export const BL_DIR_OPTS = [{ key: 'beat', label: 'Beat' }, { key: 'miss', label: 'Miss' }, { key: 'on_plan', label: 'On plan' }];
+
+// Display: $X.XXM (2 decimals) at >= $1M, $XXXk below; negatives in parentheses.
+export function dispK2(v) {
+  const r = Math.round(v);
+  const d = Math.abs(r) >= 1000 ? Math.round(v / 10) * 10 : r;
+  return d === 0 ? 0 : d;
+}
+export function fmtUSD2(v) {
+  const d = dispK2(v), a = Math.abs(d);
+  const s = a >= 1000 ? `$${(a / 1000).toFixed(2)}M` : `$${a}k`;
+  return d < 0 ? `(${s})` : s;
+}
+export const blVar = (a, b) => (a - b) / Math.abs(b);
+// Bucket index (0-4) of a displayed |gap|, or -1 when it falls between buckets.
+export function blBucketOf(absV) {
+  return BL_BUCKETS.findIndex((b, i) => (i === 0 ? absV < b.hi : absV >= b.lo - 1e-12 && absV <= b.hi + 1e-12));
+}
+// Direction of a displayed line: 'beat' | 'miss' | 'on_plan' (on plan = |gap| < 0.5%). Cost lines: above budget = miss.
+export function blDirection(key, actual, budget) {
+  const v = blVar(actual, budget);
+  if (Math.abs(v) < BL_BUCKETS[0].hi) return 'on_plan';
+  return (v > 0) !== BL_LINES[key].cost ? 'beat' : 'miss';
+}
+
+// One displayed line with a gap in bucket `bucket`, direction dir ('beat'|'miss'; ignored for on plan). null if the
+// budget is too small to show that gap cleanly.
+function blMakeLine(r, ds, key, bucket, dir) {
+  const B = dispK2(ds.budget[key]);
+  if (Math.abs(B) < BL_MIN_BUDGET) return null;
+  const bk = BL_BUCKETS[bucket];
+  const good = dir === 'beat' ? 1 : -1;
+  for (let i = 0; i < 40; i++) {
+    const m = uni(r, bk.inner[0], bk.inner[1]);
+    const sign = bucket === 0 ? (r() < 0.5 ? -1 : 1) : (BL_LINES[key].cost ? -good : good);
+    const A = dispK2(B + sign * Math.abs(B) * m);
+    const g = Math.abs(blVar(A, B));
+    if (g < bk.inner[0] - 1e-12 || g > bk.inner[1] + 1e-12) continue;
+    if (bucket > 0 && Math.sign(A - B) !== sign) continue;
+    return { key, label: BL_LINES[key].label, actual: A, budget: B };
+  }
+  return null;
+}
+// Lines on one company (one company per item). keys: candidate line keys in preference order; specs: [{bucket, dir}].
+function blLinesFor(seed, pickKeys, specs) {
+  for (let s = seed >>> 0, k = 0; k < 200; k++, s = (s + 1) >>> 0) {
+    const r = mulberry32((s ^ 0x6A09E667) >>> 0);
+    const arch = r() < 0.5 ? 'B2B' : 'B2C';
+    const ds = safeGenerate(s, arch);
+    const keys = shuffle(r, pickKeys);
+    const out = [];
+    for (const sp of specs) {
+      let line = null;
+      for (const key of keys) {
+        if (out.some((l) => l.key === key)) continue;
+        line = blMakeLine(r, ds, key, sp.bucket, sp.dir);
+        if (line) break;
+      }
+      if (!line) break;
+      out.push(line);
+    }
+    if (out.length === specs.length) return { companySeed: ds.seed, archetype: arch, lines: out };
+  }
+  throw new Error(`Baseline: no company fits from seed ${seed}`);
+}
+const ALL_LINES = Object.keys(BL_LINES);
+const PROFIT_LINES = ['revenue', 'grossProfit', 'opIncome'];
+
+export function blItem0a(seed, bucket, dir) {
+  const c = blLinesFor(seed, ALL_LINES, [{ bucket, dir }]);
+  return { type: '0a', seed: seed >>> 0, ...c, prompt: 'Beat, miss, or on plan?', options: BL_DIR_OPTS,
+    answer: bucket === 0 ? 'on_plan' : dir, trueBucket: null };
+}
+export function blItem0b(seed, bucket, dir) {
+  const c = blLinesFor(seed, ALL_LINES, [{ bucket, dir }]);
+  return { type: '0b', seed: seed >>> 0, ...c, prompt: 'How big is the gap?',
+    options: BL_BUCKETS.map((b, i) => ({ key: String(i), label: b.label })), answer: String(bucket), trueBucket: bucket };
+}
+// 0c: two revenue/profit lines, buckets differ by >= 1. Answer: the line that missed by more (in %), else neither.
+export function blItem0c(seed, specs) {
+  const c = blLinesFor(seed, PROFIT_LINES, specs);
+  const missed = c.lines.map((l, i) => ({ i, b: specs[i].bucket, miss: specs[i].bucket > 0 && specs[i].dir === 'miss' }))
+    .filter((x) => x.miss).sort((x, y) => y.b - x.b);
+  const answer = missed.length ? (missed[0].i === 0 ? 'A' : 'B') : 'neither';
+  return { type: '0c', seed: seed >>> 0, ...c, specs, prompt: 'Which missed by more, in %?',
+    options: [{ key: 'A', label: `Line A: ${c.lines[0].label}` }, { key: 'B', label: `Line B: ${c.lines[1].label}` },
+      { key: 'neither', label: 'Neither missed' }], answer, trueBucket: null };
+}
+
+// Type 1 rule (top-down; material = Var % <= -3% from displayed numbers; beats are not misses).
+export function blScanAnswer(lines) {
+  const v = Object.fromEntries(lines.map((l) => [l.key, blVar(l.actual, l.budget)]));
+  if (v.revenue <= -BL_MATERIAL) return 'revenue';
+  if (v.grossProfit <= -BL_MATERIAL) return 'cogs';
+  if (v.opIncome <= -BL_MATERIAL) return 'opex';
+  return 'none';
+}
+const blClear = (lines) => lines.every((l) => { const g = Math.abs(blVar(l.actual, l.budget)); return g < BL_CLEAR_BAND[0] || g > BL_CLEAR_BAND[1]; });
+// Revenue overlay (decision): the generator almost never misses revenue by >= 3% (about 1 in 4,000 clean items),
+// so a 'revenue' target takes the generated actual and removes v = 5-11% of budget revenue; cost of revenue moves
+// with revenue (actual GM % held) and opex is unchanged, so GP and operating income fall by the same $.
+export function blRevenueOverlay(A, B, v) {
+  const rev = Math.round(B.revenue * (1 - v));
+  const dRev = A.revenue - rev;
+  const dGP = Math.round(dRev * A.gmPct);
+  return { revenue: rev, grossProfit: A.grossProfit - dGP, opIncome: A.opIncome - dGP, dRev, dGP };
+}
+// target: 'revenue' | 'cogs' | 'opex' | 'none' | null (natural). Re-rolls seed+1 deterministically.
+export function blItem1(seed, target = null) {
+  let s = seed >>> 0;
+  for (let i = 0; i < 3000; i++, s = (s + 1) >>> 0) {
+    const r = mulberry32((s ^ 0xBB67AE85) >>> 0);
+    const arch = r() < 0.5 ? 'B2B' : 'B2C';
+    const ds = safeGenerate(s, arch);
+    if (ds.anomalies.length !== 1) continue;
+    const A = ds.quarters[7], B = ds.budget;
+    let act = { revenue: A.revenue, grossProfit: A.grossProfit, opIncome: A.opIncome };
+    let overlay = null;
+    if (target === 'revenue') { overlay = uni(r, 0.05, 0.11); act = blRevenueOverlay(A, B, overlay); }
+    const lines = PROFIT_LINES.map((key) => ({ key, label: BL_LINES[key].label, actual: dispK2(act[key]), budget: dispK2(B[key]) }));
+    if (lines.some((l) => l.budget === 0) || !blClear(lines)) continue;
+    const answer = blScanAnswer(lines);
+    if (target && answer !== target) continue;
+    return { type: '1', seed: seed >>> 0, companySeed: ds.seed, archetype: arch, anomaly: ds.anomalies[0].id, overlay,
+      rerolls: i, lines, prompt: 'Where did the miss start?', options: BL_SCAN_OPTS, answer, trueBucket: null };
+  }
+  throw new Error(`Baseline type 1: nothing fits from seed ${seed} (target ${target})`);
+}
+
+// The battery: block U (untimed) then block T (timed); each block 5 x 0a, 5 x 0b, 5 x 0c, 5 x 1, new seeds per item.
+// Per block: 0a and 0b each use all five buckets once; type 1 targets each answer once plus one natural item.
+export function buildBaseline(runSeed) {
+  const r = mulberry32((runSeed ^ 0x9E3779B9) >>> 0);
+  const seed = () => (r() * 4294967296) >>> 0;
+  const dir = () => (r() < 0.5 ? 'miss' : 'beat');
+  const items = [];
+  for (const block of ['U', 'T']) {
+    for (const b of shuffle(r, [0, 1, 2, 3, 4])) items.push(blItem0a(seed(), b, dir()));
+    for (const b of shuffle(r, [0, 1, 2, 3, 4])) items.push(blItem0b(seed(), b, dir()));
+    for (let k = 0; k < BL_PER_TYPE; k++) {
+      const [b1, b2] = shuffle(r, [0, 1, 2, 3, 4]);
+      items.push(blItem0c(seed(), [{ bucket: b1, dir: dir() }, { bucket: b2, dir: dir() }]));
+    }
+    for (const t of shuffle(r, ['revenue', 'cogs', 'opex', 'none', null])) items.push(blItem1(seed(), t));
+  }
+  items.forEach((it, i) => { it.block = i < 20 ? 'U' : 'T'; it.itemIndex = i + 1; });
+  return items;
+}
+
+// res: {given (option key|null), latencyMs, viewMs, timedOut}
+export function baselineRow(runId, ts, item, res) {
+  const given = res.timedOut ? null : res.given;
+  const correct = given != null && given === item.answer ? 1 : 0;
+  return {
+    runId, ts, block: item.block, itemIndex: item.itemIndex, itemType: item.type, seed: item.seed,
+    lineNames: item.lines.map((l) => l.label), actuals: item.lines.map((l) => l.actual), budgets: item.lines.map((l) => l.budget),
+    trueBucket: item.type === '0b' ? item.trueBucket : null, trueAnswer: item.answer, given, correct,
+    latencyMs: res.latencyMs, viewMs: item.type === '1' ? res.viewMs : null, timedOut: res.timedOut ? 1 : 0,
+    signedBucketError: item.type === '0b' && given != null ? Number(given) - item.trueBucket : null,
+  };
+}
+export const BL_COLS = ['runId', 'ts', 'block', 'itemIndex', 'itemType', 'seed', 'lineNames', 'actuals', 'budgets', 'trueBucket',
+  'trueAnswer', 'given', 'correct', 'latencyMs', 'viewMs', 'timedOut', 'signedBucketError'];
+
+// Summary: item type x block -> {n, accuracy, medianLatencyMs}; plus median viewMs for type 1 untimed.
+export function baselineSummary(rows) {
+  const cells = {};
+  for (const t of BL_TYPES) for (const b of ['U', 'T']) {
+    const rs = rows.filter((x) => x.itemType === t && x.block === b);
+    cells[`${t}|${b}`] = { n: rs.length, accuracy: mean(rs.map((x) => x.correct)), medianLatencyMs: median(rs.map((x) => x.latencyMs)) };
+  }
+  const v = rows.filter((x) => x.itemType === '1' && x.block === 'U' && x.viewMs != null).map((x) => x.viewMs);
+  return { cells, medianViewMsU: median(v) };
+}
+
+// Practice credit (minutes + streak) for a completed baseline run. Touches nothing else in the state.
+export function recordPractice(st, minutes, todayStr, yesterdayStr) {
+  const out = { ...st, minutesByDate: { ...st.minutesByDate } };
+  out.minutesByDate[todayStr] = (out.minutesByDate[todayStr] || 0) + minutes;
+  if (st.lastPracticeDate !== todayStr) out.streak = st.lastPracticeDate === yesterdayStr ? st.streak + 1 : 1;
+  out.lastPracticeDate = todayStr;
+  return out;
 }

@@ -579,6 +579,113 @@ export function runTests() {
     return `${q.prompt} → ${E.fmtAnswer(q.answer, q.unit)} | ${q.steps.join(' / ')}`;
   });
 
+  // ---------------------------------------------------------------- Baseline Test (v1.3)
+  // Independent restatement of the bucket spec.
+  const BK = [[0, 0.005], [0.02, 0.03], [0.05, 0.06], [0.09, 0.11], [0.15, 0.18]];
+  const inBucket = (g, i) => (i === 0 ? g < 0.005 : g >= BK[i][0] && g <= BK[i][1]);
+  const gap = (l) => (l.actual - l.budget) / Math.abs(l.budget);
+  const shownK = (v) => (Math.abs(v) >= 1000 ? Math.round(v / 10) * 10 : Math.round(v));
+  const COSTL = new Set(['Total Opex (cost)', 'S&M (cost)']);
+  const runs = Array.from({ length: 40 }, (_, i) => E.buildBaseline(1000 + i));
+  const blItems = runs.flat();
+
+  test('Baseline: every bucket gap lands inside its bucket after display rounding (0a, 0b, 0c)', () => {
+    let n = 0;
+    for (let b = 0; b < 5; b++) for (const dir of ['miss', 'beat']) for (let s = 1; s <= 60; s++) {
+      for (const it of [E.blItem0a(s * 97 + b, b, dir), E.blItem0b(s * 89 + b, b, dir)]) {
+        const l = it.lines[0];
+        assert(l.actual === shownK(l.actual) && l.budget === shownK(l.budget), `${it.type} seed ${it.seed} not at display precision`);
+        assert(Math.abs(l.budget) >= 300, `${it.type} seed ${it.seed} budget too small`);
+        const g = gap(l);
+        assert(inBucket(Math.abs(g), b), `${it.type} seed ${it.seed} bucket ${b}: gap ${(g * 100).toFixed(2)}%`);
+        if (b > 0) {
+          const isMiss = COSTL.has(l.label) ? g > 0 : g < 0;
+          assert(isMiss === (dir === 'miss'), `${it.type} seed ${it.seed} direction`);
+          if (it.type === '0a') assert(it.answer === dir, '0a answer');
+        } else if (it.type === '0a') assert(it.answer === 'on_plan', '0a on plan');
+        if (it.type === '0b') assert(it.answer === String(b) && it.trueBucket === b, '0b answer');
+        n++;
+      }
+    }
+    for (const it of blItems.filter((x) => x.type === '0c')) it.lines.forEach((l, i) => assert(inBucket(Math.abs(gap(l)), it.specs[i].bucket), `0c seed ${it.seed}`));
+    assert(E.fmtUSD2(1234) === '$1.23M' && E.fmtUSD2(-1236) === '($1.24M)' && E.fmtUSD2(412) === '$412k' && E.fmtUSD2(-80) === '($80k)', 'fmtUSD2');
+    return `${n} single-line items + ${blItems.filter((x) => x.type === '0c').length} 0c items`;
+  });
+  test('Baseline: 0c pairs always differ by >= 1 bucket; answer recomputed', () => {
+    for (const it of blItems.filter((x) => x.type === '0c')) {
+      const b = it.lines.map((l) => [0, 1, 2, 3, 4].find((i) => inBucket(Math.abs(gap(l)), i)));
+      assert(b[0] !== b[1], `0c seed ${it.seed} same bucket ${b}`);
+      assert(it.lines.every((l) => ['Revenue', 'Gross Profit', 'Operating Income'].includes(l.label)) && it.lines[0].label !== it.lines[1].label, '0c lines');
+      const miss = it.lines.map((l, i) => ({ i, b: b[i], m: b[i] > 0 && gap(l) < 0 })).filter((x) => x.m).sort((x, y) => y.b - x.b);
+      assert(it.answer === (miss.length ? ['A', 'B'][miss[0].i] : 'neither'), `0c seed ${it.seed} answer`);
+    }
+  });
+  const scan = [];
+  for (let s = 1; scan.length < 1000; s++) scan.push(E.blItem1(s * 7 + 3, [null, 'revenue', 'cogs', 'opex', 'none'][s % 5]));
+  test('Baseline: type-1 answers match an independent recomputation; no line in the 2-4% band', () => {
+    const dist = {}, nat = {};
+    for (const it of [...scan, ...blItems.filter((x) => x.type === '1')]) {
+      const g = it.lines.map(gap);
+      assert(it.lines.map((l) => l.label).join() === 'Revenue,Gross Profit,Operating Income', 'rows');
+      assert(g.every((x) => Math.abs(x) < 0.02 || Math.abs(x) > 0.04), `type 1 seed ${it.seed}: a line in the 2-4% band`);
+      const exp = g[0] <= -0.03 ? 'revenue' : g[1] <= -0.03 ? 'cogs' : g[2] <= -0.03 ? 'opex' : 'none';
+      assert(it.answer === exp, `type 1 seed ${it.seed}: ${it.answer} vs ${exp}`);
+      // ties to the generator (with the revenue overlay when used)
+      const ds = E.safeGenerate(it.companySeed, it.archetype), A = ds.quarters[7], B = ds.budget;
+      assert(ds.anomalies.length === 1 && ds.anomalies[0].id === it.anomaly, 'one anomaly');
+      let act = [A.revenue, A.grossProfit, A.opIncome];
+      if (it.overlay != null) {
+        const rev = Math.round(B.revenue * (1 - it.overlay)), dGP = Math.round((A.revenue - rev) * A.grossProfit / A.revenue);
+        act = [rev, A.grossProfit - dGP, A.opIncome - dGP];
+        assert(it.overlay >= 0.05 && it.overlay <= 0.11, 'overlay range');
+      }
+      it.lines.forEach((l, i) => assert(l.actual === shownK(act[i]) && l.budget === shownK(B[['revenue', 'grossProfit', 'opIncome'][i]]), `type 1 seed ${it.seed} line ${i}`));
+    }
+    for (const it of scan) dist[it.answer] = (dist[it.answer] || 0) + 1;
+    for (let s = 1; s <= 1000; s++) { const a = E.blItem1(s * 13 + 1, null).answer; nat[a] = (nat[a] || 0) + 1; }
+    for (const run of runs) {
+      const blocks = [run.slice(15, 20), run.slice(35, 40)];
+      for (const blk of blocks) for (const o of ['revenue', 'cogs', 'opex', 'none']) assert(blk.some((x) => x.answer === o), `block missing ${o}`);
+    }
+    const f = (d) => ['revenue', 'cogs', 'opex', 'none'].map((k) => `${k} ${d[k] || 0}`).join(', ');
+    return `battery mix (1,000): ${f(dist)} | natural (1,000, no target): ${f(nat)}`;
+  });
+  test('Baseline: a simulated 40-item run gives 40 rows with the right block/type counts', () => {
+    const items = E.buildBaseline(777);
+    assert(JSON.stringify(items) === JSON.stringify(E.buildBaseline(777)), 'battery not deterministic');
+    const rows = items.map((it, k) => E.baselineRow('run1', 1000 + k, it, {
+      given: k % 3 === 0 ? it.answer : it.options[(it.options.findIndex((o) => o.key === it.answer) + 1) % it.options.length].key,
+      latencyMs: 1000 + k, viewMs: it.type === '1' ? 2000 : null, timedOut: k === 39 }));
+    assert(rows.length === 40, `rows ${rows.length}`);
+    rows.forEach((r, k) => {
+      assert(r.itemIndex === k + 1 && r.block === (k < 20 ? 'U' : 'T') && r.itemType === E.BL_TYPES[Math.floor((k % 20) / 5)], `row ${k} order`);
+      assert(Object.keys(r).join() === E.BL_COLS.join(), 'column order');
+      assert(r.correct === (r.given === r.trueAnswer ? 1 : 0) && (r.viewMs == null) === (r.itemType !== '1'), `row ${k} fields`);
+      if (r.itemType === '0b' && r.given != null) assert(r.signedBucketError === Number(r.given) - r.trueBucket, 'bucket error');
+      else assert(r.signedBucketError === null, 'bucket error only on 0b');
+    });
+    assert(rows[39].timedOut === 1 && rows[39].given === null && rows[39].correct === 0, 'timeout row');
+    const S = E.baselineSummary(rows);
+    for (const t of E.BL_TYPES) for (const b of ['U', 'T']) assert(S.cells[`${t}|${b}`].n === 5, `${t}|${b} count`);
+    assert(S.medianViewMsU === 2000, 'median view');
+  });
+  test('Baseline: rows never change M1/M2 gate state, stage or level; practice credit only touches minutes/streak', () => {
+    const q = (module, n, extra) => Array.from({ length: n }, (_, i) => ({ module, ts: 100 + i, score: 1, latencyMs: 1000, ...extra }));
+    const qs = [...q('m1', 20, { stage: 2, level: null }), ...q('m2', 20, { level: 3, stage: null })];
+    const bl = E.buildBaseline(5).map((it, k) => E.baselineRow('r', 200 + k, it, { given: it.answer, latencyMs: 500, viewMs: 1, timedOut: false }));
+    for (const [m, l] of [['m1', 2], ['m2', 3]]) {
+      const a = E.gateFor(m, E.gateWindow(qs, m, l, 0), 12000), b = E.gateFor(m, E.gateWindow([...qs, ...bl], m, l, 0), 12000);
+      assert(JSON.stringify(a) === JSON.stringify(b), `${m} gate changed by baseline rows`);
+    }
+    const st = E.migrateState({ levels: { m1: 3, m2: 4 }, levelSince: { m1: 9, m2: 8 }, m1SeenStages: [1, 2, 3], schema: 2, streak: 4, lastPracticeDate: '2026-11-30', minutesByDate: {} }, 1).state;
+    const after = E.recordPractice(st, 7, '2026-12-01', '2026-11-30');
+    assert(JSON.stringify(after.levels) === JSON.stringify(st.levels) && JSON.stringify(after.levelSince) === JSON.stringify(st.levelSince)
+      && after.m1SeenStages.join() === '1,2,3' && after.schema === 2, 'levels/stage/window untouched');
+    assert(after.streak === 5 && after.minutesByDate['2026-12-01'] === 7 && after.lastPracticeDate === '2026-12-01', 'minutes/streak credited');
+    assert(E.recordPractice(after, 3, '2026-12-01', '2026-11-30').streak === 5, 'same day does not double-count streak');
+    assert(st.minutesByDate['2026-12-01'] === undefined, 'recordPractice is pure');
+  });
+
   const passed = results.filter((r) => r.pass).length;
   return { results, passed, failed: results.length - passed, total: results.length };
 }

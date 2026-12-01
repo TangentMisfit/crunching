@@ -19,7 +19,7 @@ Local folder: `C:\crunching_skills`. GitHub repo name: `crunching` (Pages URL pa
 |---|---|
 | `docs/index.html` | UI shell, inline CSS |
 | `docs/app.js` | screens, timers, keypad, storage, levels (DOM code) |
-| `docs/engine.js` | pure functions, no DOM: seeded generator, anomalies, `validate()`, question builders, M1 stages + re-roll, scoring, gates, state migration, formatting |
+| `docs/engine.js` | pure functions, no DOM: seeded generator, anomalies, `validate()`, question builders, M1 stages + re-roll, Baseline Test battery, scoring, gates, state migration, formatting |
 | `docs/version.js` | classic script; sets `self.CRUNCH_VERSION = {APP_VERSION, CACHE_VERSION}`. Loaded by index.html and by sw.js (`importScripts`) so there is one place to bump |
 | `docs/sw.js` | service worker, cache-first app shell |
 | `docs/manifest.json`, `docs/icons/icon-192.png`, `docs/icons/icon-512.png` | PWA install ("C" monogram, dark bg) |
@@ -174,6 +174,8 @@ The app validates every generated dataset; on failure it regenerates with seed+1
 ## 5. Train screen
 - Header: today's practice minutes and streak (consecutive local days with ≥ 1 completed session; shown as 0 if the last
   practice day is before yesterday).
+- First card: **Baseline Test** (section 7b): "6-8 min. Run once now, then monthly.", last run date (or "not run yet"),
+  Start baseline.
 - Card for Module 1: name, "Stage N: <name>", gate status (Calibrating / Advance / Hold / Drill) of the current
   window, last-20 accuracy, median latency, Start, and a "Show me again" link (replays the guided scan for the current
   stage, then starts). Module 2 card: name, level 1–5 ("L#"), same stats, Start. Modules 3 and 4: "coming soon" cards.
@@ -255,6 +257,57 @@ Full-table questions (stage 6 exactly; stage 5 restricted to visible rows):
 - Table font: stage 1 `clamp(16px, 5.4vw, 26px)` (22px at 412px wide), stages 2–3 `clamp(13px, 3.6vw, 20px)`
   (14.8px at 412px), stages 4–6 unchanged (`clamp(11px, 2.8vw, 15px)`). tabular-nums everywhere.
 
+## 7b. Baseline Test (v1.3)
+A fixed 40-item diagnostic battery: where P&L reading breaks down (number comparison, % sizing, holding two gaps,
+scanning a table) and whether timing pressure is the cause. Results are exported for outside analysis.
+**It never touches M1/M2** (questions, stages, levels, gates, windows); a completed run counts toward today's minutes
+and the streak (`recordPractice`, which changes only `minutesByDate`, `streak`, `lastPracticeDate`).
+- Repeatable anytime; each run gets a `runId`. Quitting mid-run discards the run. No feedback between items.
+- **Run seed (decision):** "fixed" = fixed structure. Every run draws a new random run seed; `buildBaseline(runSeed)`
+  derives every item seed from it (deterministic), so runs can't be memorized but each item is reproducible.
+- **Display:** `$X.XXM` (2 decimals) at ≥ $1M, `$XXXk` below, negatives in parentheses (`fmtUSD2` / `dispK2`). Values
+  are stored and compared at that precision.
+- **Gap buckets** on |Var %| = |Actual − Budget| / |Budget| from the displayed numbers: on plan < 0.5%; small 2–3%;
+  medium 5–6%; large 9–11%; very large 15–18%. **Never near edges (decision):** |v| is drawn from an inner range
+  (on plan 0–0.3%, 2.2–2.8%, 5.2–5.8%, 9.3–10.7%, 15.5–17.5%) and redrawn until the *displayed* gap is still inside it.
+- Items 0a–0c: lines from the current-quarter **budget** of a generated company (one company per item): Revenue,
+  Gross Profit, Operating Income, Total Opex (cost), S&M (cost). Actual = Budget + sign × |Budget| × v. Direction
+  miss/beat 50/50; for cost lines a miss = actual above budget. **Decision:** a line needs |budget| ≥ $300k (display
+  rounding is too coarse below that); else another line, else the next company seed.
+- **0a Direction:** one line. MC Beat / Miss / On plan. Per block the 5 items use each bucket once (decision).
+- **0b Size:** one line. MC "How big is the gap?" On plan (<1%) / About 2-3% / About 5-6% / About 10% / 15%+.
+  Each bucket once per block (decision). `trueBucket` = index 0–4.
+- **0c Compare:** two of Revenue / Gross Profit / Operating Income (one company), labeled A and B. MC "Which missed by
+  more, in %?" Line A / Line B / Neither missed. Two different buckets (so they differ by ≥ 1). Answer: the line that
+  missed with the larger bucket; no miss (beat or on plan) → Neither.
+- **1 Scan:** Revenue, Gross Profit, Operating Income; Actual (generator actual) vs Budget, one anomaly. MC "Where did
+  the miss start?" Revenue / Cost of revenue / Opex / No miss. Rule (top-down; material = Var % ≤ −3% from displayed
+  numbers; beats are not misses): Revenue → else Gross Profit → "Cost of revenue" → else Operating Income → "Opex"
+  → else "No miss". Re-roll seed+1 (deterministic) if any line's |Var %| is in 2–4%.
+  Each block targets every answer once plus one natural item (re-roll until the target answer comes up).
+  **Revenue overlay (decision / deviation):** the generator essentially never misses revenue by ≥ 3% (about 1 in 4,000
+  clean one-anomaly items), so the "Revenue" target takes the generated actual and sets revenue = budget × (1 − v),
+  v = 5–11%; cost of revenue moves with revenue (actual GM % held), opex unchanged, so GP and operating income fall by
+  the same $. Logged as `overlay` on the item (not in the CSV). Natural mix without targets (1,000 items): revenue 0,
+  cost of revenue 166, opex 638, no miss 196.
+- **Battery (fixed order):** Block U (untimed) items 1–20, then Block T (timed) items 21–40, each block 5 × 0a, 5 × 0b,
+  5 × 0c, 5 × 1 in that order, new seeds per item. Intro screen before each block ("Untimed: take as long as you
+  need." / "Timed: answer before the bar runs out.").
+  - U: 0a–0c stimulus + options together, no timer. Type 1: table alone with "Hide and answer"; options then appear
+    with the table hidden; `viewMs` = table shown → hide.
+  - T: answer timers 0a 5s, 0b 8s, 0c 8s; type 1 = 15s flash then 15s answer (`viewMs` = 15000). Timeout → given
+    null, correct 0, `timedOut` 1, latency = limit.
+- **Log** `crunch_baseline` (array, written when the run completes), one row per item, in this column order:
+  `runId, ts, block (U|T), itemIndex (1-40), itemType (0a|0b|0c|1), seed (item seed), lineNames, actuals, budgets
+  (displayed $k), trueBucket (0b only), trueAnswer, given, correct (0/1), latencyMs, viewMs (type 1 only), timedOut
+  (0/1), signedBucketError (0b only: given bucket index − true index; negative = underestimated)`.
+- **End summary:** item type × block (U, T): accuracy %, median latency; median viewMs for type 1 untimed. Numbers only.
+  Button "Export baseline CSV".
+- **Export:** Settings → "Export baseline CSV" (all runs): `crunching_baseline_YYYYMMDD.csv`, one row per item,
+  columns as above, arrays joined with `|`. Reset-all clears `crunch_baseline` (it is a `crunch_` key).
+  **Decision:** baseline CSVs are not importable; Import recognizes them (`runId` header) and skips them so they can
+  never land in `crunch_questions`.
+
 ## 7. Module 2 — Sensitivity Math
 - Session = 8 questions from a generated company. Anchors rounded: ARR balances to $0.5M; quarterly flows (new ARR,
   S&M, TTM expansion/churn) to $0.1M (decision: $0.5M would zero out small flows); monthly burn to $50k; cash to $1M;
@@ -307,7 +360,8 @@ Full-table questions (stage 6 exactly; stage 5 restricted to visible rows):
   accuracy, median latency, gate); per tag (all modules): attempts, accuracy, median latency, worst accuracy first.
 - Settings: Export CSV (two downloads; both have a `stage` column, blank for M2 and old rows), Import CSV (merge by
   ts + sessionId, no duplicates; file type detected from header; a missing `stage` column is fine), Reset (two-tap
-  confirm, removes only `crunch_` keys), app version and CACHE_VERSION.
+  confirm, removes only `crunch_` keys), Export baseline CSV (section 7b), app version and CACHE_VERSION.
+- `crunch_baseline`: baseline item rows (section 7b). Separate from `crunch_questions`; gates never read it.
 
 ## 11. Tests (tests.js)
 Determinism; 500 seeds per archetype pass `validate()` (now also S&M = round(S&M% × revenue) except the
@@ -338,6 +392,13 @@ never have two anomalies; re-roll is deterministic and walks seed+1; guided-scan
 order; M1 gate on synthetic logs (Calibrating, Drill, Advance without latency, Hold, old stage-less rows ignored,
 window reset, bounds 1..6) and M2 still applies latency; migration of a v1.1.1 state (M1 → Stage 1, M2 unchanged).
 
+**Baseline tests (v1.3)** — every bucket's displayed gap lands inside its bucket (0a, 0b, 0c; display precision and
+direction checked); 0c pairs differ by ≥ 1 bucket and the answer is recomputed; type-1 answers match an independent
+recomputation from the generator (and the revenue overlay) over 1,000 items, no type-1 line in the 2–4% band, every
+answer present in every block; a simulated 40-item run gives 40 rows in column order with 5 per type × block;
+baseline rows never change M1/M2 gate results, levels, stage, window or seen stages, and practice credit only touches
+minutes/streak.
+
 ## 12. Done criteria
-tests.html all PASS; local run works (both cards, full M1 + M2 sessions, logs persist, CSV export); SW caches the
+tests.html all PASS; local run works (all cards, full baseline run, full M1 + M2 sessions, logs persist, CSV export); SW caches the
 shell (works offline after first visit); this file matches the build.

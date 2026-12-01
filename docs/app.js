@@ -7,7 +7,7 @@ const $tabs = document.getElementById('tabs');
 const MODULE_NAME = { m1: 'P&L Flash', m2: 'Sensitivity Math' };
 
 // ------------------------------------------------------------------ storage (every key starts with crunch_)
-const K = { Q: 'crunch_questions', S: 'crunch_sessions', ST: 'crunch_state' };
+const K = { Q: 'crunch_questions', S: 'crunch_sessions', ST: 'crunch_state', BL: 'crunch_baseline' };
 function load(key, def) {
   try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : def; } catch { return def; }
 }
@@ -111,13 +111,101 @@ function renderTrain() {
       <button class="btn" data-start="${m}">Start</button>
       ${m === 'm1' ? '<button class="link" data-guide>Show me again</button>' : ''}</div>`;
   };
+  const bl = load(K.BL, []);
+  const lastBl = bl.length ? localDate(Math.max(...bl.map((r) => r.ts))) : null;
   show(`<div class="top"><h1>Crunching</h1><div class="stats"><span>Today <b class="num">${mins}</b> min</span><span>Streak <b class="num">${currentStreak(st)}</b></span></div></div>
+    <div class="card"><div class="card-h"><h2>Baseline Test</h2><span class="muted num">${lastBl ? `last ${lastBl}` : 'not run yet'}</span></div>
+      <p>6-8 min. Run once now, then monthly.</p>
+      <button class="btn" data-baseline>Start baseline</button></div>
     ${card('m1', 'Read a budget-vs-actual P&amp;L in seconds. Find the miss and its root cause.')}
     ${card('m2', 'In-head what-if math on burn, runway, margin, payback, Rule of 40 and NDR.')}
     <div class="card soon"><div class="card-h"><h2>Module 3</h2><span class="muted">coming soon</span></div></div>
     <div class="card soon"><div class="card-h"><h2>Module 4</h2><span class="muted">coming soon</span></div></div>`);
   $main.querySelectorAll('[data-start]').forEach((b) => { b.onclick = () => startSession(b.dataset.start); });
   $main.querySelector('[data-guide]').onclick = () => startSession('m1', true);
+  $main.querySelector('[data-baseline]').onclick = startBaseline;
+}
+
+// ------------------------------------------------------------------ BASELINE TEST (never touches M1/M2 levels or gates)
+function startBaseline() {
+  const R = { runId: newId(), startTs: Date.now(), items: E.buildBaseline(E.randomSeed()), rows: [], i: 0 };
+  enterSession();
+  blIntro(R, 'U');
+}
+function blIntro(R, block) {
+  const txt = block === 'U' ? 'Untimed: take as long as you need.' : 'Timed: answer before the bar runs out.';
+  show(`${sessionBar(`Baseline · Block ${block}`)}<h1>Block ${block === 'U' ? '1 of 2' : '2 of 2'}</h1>
+    <p class="prompt">${txt}</p><p class="muted">20 items. No feedback until the end.</p>
+    <button class="btn" data-go>Start block</button>`);
+  const go = () => blItem(R);
+  $main.querySelector('[data-go]').onclick = go;
+  keyHandler = (e) => { if (e.key === 'Enter') go(); };
+}
+function blTable(item) {
+  const name = (l, i) => (item.type === '0c' ? `${i === 0 ? 'A' : 'B'}: ${l.label}` : l.label);
+  return `<div class="plwrap"><table class="pl s1 bl"><thead><tr><th></th><th>Actual</th><th>Budget</th></tr></thead><tbody>${item.lines.map((l, i) =>
+    `<tr><th>${esc(name(l, i))}</th><td>${E.fmtUSD2(l.actual)}</td><td>${E.fmtUSD2(l.budget)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+function blItem(R) {
+  const item = R.items[R.i];
+  const timed = item.block === 'T';
+  const bar = sessionBar(`Baseline · ${item.itemIndex}/40`);
+  if (item.type !== '1') { blAsk(R, item, bar + blTable(item), timed ? E.BL_TIME_MS[item.type] : null, null); return; }
+  // type 1: table alone first
+  if (timed) {
+    show(`${bar}${timerHTML()}${blTable(item)}`);
+    runTimer($main, E.BL_FLASH_MS, () => blAsk(R, item, bar, E.BL_TIME_MS[1], E.BL_FLASH_MS));
+  } else {
+    show(`${bar}${blTable(item)}<button class="btn" data-hide style="margin-top:14px">Hide and answer</button>`);
+    const t0 = performance.now();
+    const hide = () => blAsk(R, item, bar, null, Math.round(performance.now() - t0));
+    $main.querySelector('[data-hide]').onclick = hide;
+    keyHandler = (e) => { if (e.key === 'Enter') hide(); };
+  }
+}
+function blAsk(R, item, headHTML, limitMs, viewMs) {
+  show(`${headHTML}${limitMs ? timerHTML() : ''}<p class="prompt">${esc(item.prompt)}</p>
+    <div class="opts">${item.options.map((o) => `<button class="opt" data-k="${esc(o.key)}">${esc(o.label)}</button>`).join('')}</div>`);
+  const t0 = performance.now();
+  let finished = false;
+  const finish = (given, timedOut) => {
+    if (finished) return;
+    finished = true;
+    clearActive();
+    const latencyMs = timedOut ? limitMs : Math.round(performance.now() - t0);
+    R.rows.push(E.baselineRow(R.runId, Date.now(), item, { given, latencyMs, viewMs, timedOut }));
+    R.i++;
+    if (R.i >= R.items.length) blFinish(R);
+    else if (R.i === 20) blIntro(R, 'T');
+    else blItem(R);
+  };
+  $main.querySelectorAll('.opt').forEach((b) => { b.onclick = () => finish(b.dataset.k, false); });
+  const kh = (e) => { const i = '12345'.indexOf(e.key); if (i >= 0 && item.options[i]) finish(item.options[i].key, false); };
+  keyHandler = kh;
+  if (limitMs) { runTimer($main, limitMs, () => finish(null, true)); keyHandler = kh; }
+}
+function blFinish(R) {
+  clearActive();
+  const all = load(K.BL, []);
+  all.push(...R.rows);
+  save(K.BL, all);
+  save(K.ST, E.recordPractice(getState(), (Date.now() - R.startTs) / 60000, today(), yesterday()));
+  const S = E.baselineSummary(R.rows);
+  const NAME = { '0a': '0a Direction', '0b': '0b Size', '0c': '0c Compare', 1: '1 Scan' };
+  show(`<h1>Baseline complete</h1>
+    <table class="tbl"><thead><tr><th>Item</th><th>U acc</th><th>U median</th><th>T acc</th><th>T median</th></tr></thead><tbody>
+    ${E.BL_TYPES.map((t) => { const u = S.cells[`${t}|U`], m = S.cells[`${t}|T`];
+      return `<tr><td class="l">${NAME[t]}</td><td>${pct0(u.accuracy)}</td><td>${secs(u.medianLatencyMs)}</td><td>${pct0(m.accuracy)}</td><td>${secs(m.medianLatencyMs)}</td></tr>`; }).join('')}
+    </tbody></table>
+    <div class="kv" style="margin-top:12px;font-size:14px"><span class="muted">1 Scan, untimed: median view time</span><b>${secs(S.medianViewMsU)}</b></div>
+    <div class="btns"><button class="btn ghost" data-exp>Export baseline CSV</button><button class="btn" data-done>Done</button></div>`);
+  $main.querySelector('[data-exp]').onclick = exportBaseline;
+  $main.querySelector('[data-done]').onclick = () => setTab('train');
+}
+function exportBaseline() {
+  const d = today().replace(/-/g, '');
+  const rows = load(K.BL, []).map((r) => ({ ...r, lineNames: r.lineNames.join('|'), actuals: r.actuals.join('|'), budgets: r.budgets.join('|') }));
+  download(`crunching_baseline_${d}.csv`, toCSV(rows, E.BL_COLS));
 }
 
 function startSession(m, replayGuide = false) {
@@ -492,6 +580,8 @@ function importCSV(text) {
   const rows = parseCSV(text.replace(/^﻿/, ''));
   if (!rows.length) return { kind: null, added: 0, dup: 0 };
   const head = rows[0].map((h) => h.trim());
+  // Baseline CSVs are for outside analysis; they are not imported (and must never land in crunch_questions).
+  if (head.includes('runId')) return { kind: 'baseline', skipped: true, added: 0, dup: 0 };
   const kind = head.includes('avgScore') ? 'sessions' : head.includes('latencyMs') ? 'questions' : null;
   if (!kind) return { kind: null, added: 0, dup: 0 };
   const key = kind === 'sessions' ? K.S : K.Q;
@@ -515,10 +605,12 @@ function importCSV(text) {
 // ------------------------------------------------------------------ SETTINGS
 function renderSettings() {
   const nq = load(K.Q, []).length, ns = load(K.S, []).length;
+  const nbl = new Set(load(K.BL, []).map((r) => r.runId)).size;
   show(`<h1>Settings</h1>
     <h3>Export</h3>
     <div class="btns" style="margin-top:0"><button class="btn ghost" data-exp="q">Questions CSV</button><button class="btn ghost" data-exp="s">Sessions CSV</button></div>
-    <div class="note">${nq} questions, ${ns} sessions stored on this device.</div>
+    <button class="btn ghost" data-exp="b" style="margin-top:10px">Export baseline CSV</button>
+    <div class="note">${nq} questions, ${ns} sessions, ${nbl} baseline runs stored on this device.</div>
     <h3>Import</h3>
     <button class="btn ghost" data-imp>Import CSV files</button><input type="file" accept=".csv,text/csv" multiple>
     <div class="note" data-impmsg>Merges by ts + sessionId; duplicates are skipped.</div>
@@ -532,12 +624,14 @@ function renderSettings() {
   const stamp = today();
   $main.querySelector('[data-exp="q"]').onclick = () => download(`crunch_questions_${stamp}.csv`, toCSV(load(K.Q, []), Q_COLS));
   $main.querySelector('[data-exp="s"]').onclick = () => download(`crunch_sessions_${stamp}.csv`, toCSV(load(K.S, []), S_COLS));
+  $main.querySelector('[data-exp="b"]').onclick = exportBaseline;
   const input = $main.querySelector('input[type=file]');
   $main.querySelector('[data-imp]').onclick = () => input.click();
   input.onchange = async () => {
     const out = [];
     for (const f of input.files) {
       const r = importCSV(await f.text());
+      if (r.skipped) { out.push(`${f.name}: baseline CSVs are export-only, not imported`); continue; }
       out.push(r.kind ? `${f.name}: +${r.added} ${r.kind}${r.dup ? `, ${r.dup} duplicates skipped` : ''}` : `${f.name}: not a Crunching CSV`);
     }
     $main.querySelector('[data-impmsg]').textContent = out.join(' · ');
