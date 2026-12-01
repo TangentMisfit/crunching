@@ -19,7 +19,7 @@ Local folder: `C:\crunching_skills`. GitHub repo name: `crunching` (Pages URL pa
 |---|---|
 | `docs/index.html` | UI shell, inline CSS |
 | `docs/app.js` | screens, timers, keypad, storage, levels (DOM code) |
-| `docs/engine.js` | pure functions, no DOM: seeded generator, anomalies, `validate()`, question builders, scoring, gates, formatting |
+| `docs/engine.js` | pure functions, no DOM: seeded generator, anomalies, `validate()`, question builders, M1 stages + re-roll, scoring, gates, state migration, formatting |
 | `docs/version.js` | classic script; sets `self.CRUNCH_VERSION = {APP_VERSION, CACHE_VERSION}`. Loaded by index.html and by sw.js (`importScripts`) so there is one place to bump |
 | `docs/sw.js` | service worker, cache-first app shell |
 | `docs/manifest.json`, `docs/icons/icon-192.png`, `docs/icons/icon-512.png` | PWA install ("C" monogram, dark bg) |
@@ -38,7 +38,8 @@ Local folder: `C:\crunching_skills`. GitHub repo name: `crunching` (Pages URL pa
 
 - Dark, high contrast, zero clutter. bg `#0b0d10`, text `#e8eaed`, accent `#4cc2ff`, good `#3ddc84`, bad `#ff5c5c`, warn `#ffb84d`.
 - Numbers: `ui-monospace, "Roboto Mono", monospace`, `font-variant-numeric: tabular-nums`, right-aligned.
-- Thumb targets ≥ 48px. Bottom tab bar: Train, Progress, Settings (hidden during a session; a Quit button is shown instead).
+- Thumb targets ≥ 48px. Bottom tab bar: Train, Progress, Settings (hidden during a session; a Quit button is shown instead;
+  the M1 guided-scan screen shows Back instead).
   Drills and Curriculum are v2 — do not build.
 - P&L tables fit portrait (compact, font scales with viewport width) and get roomier in landscape. Orientation not locked.
 - Countdown = shrinking bar + seconds remaining.
@@ -155,7 +156,8 @@ Revenue; Hosting; Support; Gross Profit; GM % (var in bps); S&M; R&D; G&A; Total
   Var $ when the budget is negative, e.g. operating loss). Var% blank for ratio/month rows or when Budget = 0.
 - bps var = (Actual − Budget) × 10000. PY column = Q3 actual.
 - Favorable = sign(var) × direction (revenue-like +1, cost-like −1: hosting, support, S&M, R&D, G&A, opex, burn).
-  Coloring is neutral when |Var%| < 0.5% or |bps| < 10 (decision: reduce noise).
+  Coloring is neutral when |Var%| < 0.5% or |bps| < 10 (decision: reduce noise). This is the M1 Stage 6 coloring;
+  stages 1–5 use material-only coloring (section 6).
 
 ### validate(dataset) → list of failures (must be empty)
 For every quarter and for budget and actual: ARR rollforward and Beg = prior End; revenue formula; GP, Total Opex,
@@ -172,13 +174,58 @@ The app validates every generated dataset; on failure it regenerates with seed+1
 ## 5. Train screen
 - Header: today's practice minutes and streak (consecutive local days with ≥ 1 completed session; shown as 0 if the last
   practice day is before yesterday).
-- Cards for Module 1 and Module 2: name, level 1–5, gate status (Calibrating / Advance / Hold / Drill) of the current
-  window, last-20 accuracy, median latency, Start. Modules 3 and 4: "coming soon" cards.
+- Card for Module 1: name, "Stage N: <name>", gate status (Calibrating / Advance / Hold / Drill) of the current
+  window, last-20 accuracy, median latency, Start, and a "Show me again" link (replays the guided scan for the current
+  stage, then starts). Module 2 card: name, level 1–5 ("L#"), same stats, Start. Modules 3 and 4: "coming soon" cards.
 
-## 6. Module 1 — P&L Flash
-- Session = 5 flashes. Each: random seed + archetype; show current-quarter BvA table with header (archetype, quarter
-  label, Flash countdown). Flash time: L1 10s, L2 8s, L3 6s, L4 5s, L5 4s; then the table is hidden.
-- 3 questions, 12s each:
+## 6. Module 1 — P&L Flash (progressive ladder, v1.2)
+Why: the full 17-row × 5-column table at the start overwhelms a learner; nothing pops out. M1 now builds the scan habit
+on small tables first, then adds rows. M1 uses **stages 1–6**, not levels (M2 keeps levels 1–5).
+
+| Stage | Name | Rows | Columns | Flash s | Answer s | Qs |
+|---|---|---|---|---|---|---|
+| 1 | Top line | Revenue, Gross Profit, Op Income | Actual, Budget | 15 | 15 | 2 |
+| 2 | Variance | Revenue, Gross Profit, Op Income | Actual, Budget, Var $, Var % | 15 | 15 | 2 |
+| 3 | Margins | Revenue, Gross Profit, GM %, Total Opex, Op Income, Op Margin % | same | 12 | 15 | 2 |
+| 4 | Cost lines | Revenue, Hosting, Support, Gross Profit, GM %, S&M, R&D, G&A, Total Opex, Op Income, Op Margin % | same | 12 | 12 | 3 |
+| 5 | Full P&L | Stage 4 rows + divider + Ending ARR, Monthly Burn, Runway (mo) | same | 10 | 12 | 3 |
+| 6 | Full + KPIs | full BvA table (adds NDR, Ending Cash) | + PY | 10 | 12 | 3 |
+
+- Session = 5 flashes at every stage. Each flash: random seed + archetype → `generateForStage` → table for the stage
+  (header: archetype, quarter label, Flash countdown); after the flash time the table is hidden and the questions run.
+- **Re-roll (deterministic):** generate with the normal seeded generator; if the dataset does not fit the stage, try
+  seed+1, seed+2, … (same seed + stage → same dataset). "Fit" = anomaly mix allowed at the stage AND every question
+  has a clear answer from the displayed numbers (below). Observed average re-rolls per dataset (seeds 1–500 × 2
+  archetypes): S1 3.1, S2 1.9, S3 1.7, S4 1.5, S5 0, S6 0.
+- Anomaly fit: stages 1–3 exactly one anomaly (any type); stage 4 only hosting_outgrowth, paid_search_inflation,
+  hiring_pull_forward (1 or 2); stages 5–6 any (1 or 2).
+  **Decision (stage 4):** paid_search_inflation's primary line (Ending ARR) is hidden at stage 4, so stage 4 asks about
+  each anomaly's **cost line**: hosting → Hosting, paid search → S&M, hiring → R&D.
+  **Decision (stage 5):** churn_spike's primary (NDR) is hidden at stage 5; its first visible highlighted line (Ending
+  ARR) stands in as the Q a answer (`visiblePrimary`). Distractors at stage 5 are drawn only from visible rows.
+- **Displayed values (decision):** every stage-1–4 answer is computed from the numbers as displayed (`m1StageView`):
+  $k at display precision (`dispK`), Var % at 0.1%, bps integer. At stage 1 (no variance columns) a line's gap is
+  shown Actual − shown Budget.
+- "On plan" = |Var %| < 1% of |Budget|. **Clarity rules (decision):** a dataset is re-rolled when a call would be a
+  coin flip at a glance: any |Var %| that matters for a call in (0.5%, 1.5%); a "biggest $ miss" whose runner-up is
+  ≥ 1/1.25 of it; a stage-3 driver share between 15% and 35%; |GM var| < 10 bps at stage 3; at stage 4 the biggest
+  cost overrun must be the cost line of `anomalies[0]` and ≥ 1.25× the runner-up.
+
+### Questions per stage
+| Stage | Q | Type | Tag | Answer |
+|---|---|---|---|---|
+| 1 | a | MC: "Which line missed budget by the most (in $)?" Revenue / Gross Profit / Op Income / "All on plan (no miss)" | variance_read | largest $ gap among lines that missed by ≥ 1%; none → "All on plan" (decision: also when lines beat) |
+| 1 | b | MC: "Operating income vs budget?" Beat / Missed / On plan (within 1%) | variance_read | from Op Income Var % |
+| 2 | a | MC: biggest $ miss, 3 rows | variance_read | most negative Var $ (must be a ≥ 1.5% miss) |
+| 2 | b | numeric %: Var % of that line | variance_read | displayed Var % |
+| 3 | a | numeric bps: GM variance | margin | displayed GM bps |
+| 3 | b | MC: "What drove the Operating Income miss?" Gross profit / Opex / Both / "Neither (no miss)" | diagnosis | GP shortfall vs opex overrun; the smaller share ≥ 35% → Both, ≤ 15% → the larger; Op Income not missed → Neither (decision) |
+| 4 | a | MC 4: "Which cost line drove the biggest miss?" (Hosting, Support, S&M, R&D, G&A; never another injected anomaly's line) | variance_read | largest cost overrun = cost line of `anomalies[0]` |
+| 4 | b | numeric: hosting → 50/50 GM var bps or Hosting Var $k; paid search / hiring → that cost line's Var $k | margin | displayed |
+| 4 | c | MC 4: root cause | diagnosis | `anomalies[0]`; distractors: non-injected stage-4 anomalies first, then the others (decision) |
+| 5–6 | a, b, c | the full-table questions below, restricted to visible rows | | |
+
+Full-table questions (stage 6 exactly; stage 5 restricted to visible rows):
   - a (tag `variance_read`, MC 4): which line drove the biggest miss = `anomalies[0].primary`. Distractors: other
     anomalies' primary lines first, then support / G&A / revenue / S&M; never a line highlighted by an injected anomaly
     or directly downstream of one (hosting/hiring → op margin, burn, cash, runway).
@@ -188,7 +235,25 @@ The app validates every generated dataset; on failure it regenerates with seed+1
     **Decision:** the expected value is computed from the values *as displayed* in the table (e.g. burn rounded to
     $0.1M if ≥ $1M), so display rounding never costs points.
   - c (tag `diagnosis`, MC 4): root-cause sentence: correct anomaly's `rootCause` vs 3 from non-injected anomalies.
-- Reveal: table again with anomaly rows highlighted, all diagnostics (biggest first), correct vs my answers.
+- Root cause is not asked at stages 1–3.
+- Reveal: the stage's table again with visible anomaly rows highlighted, all diagnostics (biggest first), correct vs my
+  answers.
+
+### Guided scan (fading support)
+- First time at each stage (`crunch_state.m1SeenStages`), before the session: one UNTIMED example table (deterministic,
+  B2B, from seed 101; from stage 2 on, the first one with a red cell) with numbered markers for the scan order:
+  1 Revenue Var % (stage 1: Revenue row) → 2 Gross Profit, or GM % from stage 3 → 3 Op Income → 4 the biggest red
+  variance cell (largest |Var $| among bad-colored $ rows, else largest |bps|). Only markers for visible rows/cells
+  (stage 1 has no variance columns, so no marker 4). One-line caption per marker. Button "Got it, start" (marks the
+  stage seen). "Back" returns to Train without starting.
+
+### Highlighting by stage
+- Material = |Var %| ≥ 3% ($ rows), |GM/op-margin var| ≥ 50 bps (% rows), |runway var| ≥ 3% of budget runway (decision).
+- Stages 1–3: variance columns get a subtle accent tint; only material variances are colored good/bad; everything else
+  neutral grey. Stages 4–5: material-only coloring, no tint. Stage 6: v1.1 coloring (section 3).
+- Negative values of revenue-like rows (e.g. an operating loss) stay red in Actual/Budget at every stage.
+- Table font: stage 1 `clamp(16px, 5.4vw, 26px)` (22px at 412px wide), stages 2–3 `clamp(13px, 3.6vw, 20px)`
+  (14.8px at 412px), stages 4–6 unchanged (`clamp(11px, 2.8vw, 15px)`). tabular-nums everywhere.
 
 ## 7. Module 2 — Sensitivity Math
 - Session = 8 questions from a generated company. Anchors rounded: ARR balances to $0.5M; quarterly flows (new ARR,
@@ -215,24 +280,34 @@ The app validates every generated dataset; on failure it regenerates with seed+1
 - Numeric: rel error ≤ 2% → 1.0, ≤ 5% → 0.5, else 0. bps answers: abs error ≤ 10 bps → 1, ≤ 25 → 0.5. Wrong sign → 0.
 - MC: 1/0. Latency = ms from question shown to submit.
 
-## 9. Levels and gates (per module)
-- Window = last 20 scored questions in the module at the current level since the last level change
-  (`crunch_state.levelSince[module]`, decision: timestamp marker that implements "reset the window").
-- < 20 → Calibrating. Accuracy < 60% → Drill (demote, min 1, reset). Accuracy ≥ 85% AND median latency ≤ 70% of the
-  question limit (M1: 12s) → Advance (promote, max 5, reset). Else Hold. Drill checked first. Evaluated at session end
-  and shown on the summary.
+## 9. Levels / stages and gates (per module)
+- Window = last 20 scored questions in the module at the current level (M2) or stage (M1) since the last change
+  (`crunch_state.levelSince[module]`, decision: timestamp marker that implements "reset the window"). M1 windows read
+  only rows that have a `stage` (pre-v1.2 M1 rows never count). `gateWindow()` / `gateFor()` in engine.js.
+- < 20 → Calibrating. Accuracy < 60% → Drill (down one, min 1, reset). Drill checked first.
+- M2: Accuracy ≥ 85% AND median latency ≤ 70% of the question limit → Advance (up one, max 5, reset). Else Hold.
+- M1: Accuracy ≥ 85% → Advance (up one stage, max 6, reset). **No latency requirement** (speed comes from the
+  shrinking flash times). Else Hold.
+- Evaluated at session end and shown on the summary. M1 summary shows "Stage N: <name>", accuracy, gate and, on
+  Advance, "Next: <stage name>, now you'll also see <new rows / columns>" (`m1StageAdds`).
 
 ## 10. Logging and progress (localStorage)
-- `crunch_questions`: `{ts, sessionId, module, level, template_or_qtype, tag, seed, archetype, expected, expectedUnit, given, givenUnit, score, latencyMs, timedOut}`
-  (MC: expected/given are option keys, unit `choice`).
-- `crunch_sessions`: `{sessionId, ts, module, level, n, avgScore, medianLatencyMs, gateResult}`
-- `crunch_state`: `{levels:{m1,m2}, streak, lastPracticeDate, minutesByDate, levelSince:{m1,m2}}`
+- `crunch_questions`: `{ts, sessionId, module, level, stage, template_or_qtype, tag, seed, archetype, expected, expectedUnit, given, givenUnit, score, latencyMs, timedOut}`
+  (MC: expected/given are option keys, unit `choice`). New M1 rows: `stage` 1–6 and `level` null; M2 rows: `stage`
+  null. Old (pre-v1.2) rows keep their fields and have no stage.
+- `crunch_sessions`: `{sessionId, ts, module, level, stage, n, avgScore, medianLatencyMs, gateResult}` (same rule).
+- `crunch_state`: `{levels:{m1,m2}, streak, lastPracticeDate, minutesByDate, levelSince:{m1,m2}, m1SeenStages:[], schema}`.
+  Since schema 2, `levels.m1` is the M1 **stage** (1–6).
+- **Migration (v1.2.0, `migrateState`, pure):** a state without `schema` (v1.1.x or a fresh install) gets M1 = Stage 1,
+  `levelSince.m1` = now (window reset), `m1SeenStages` = [], `schema` = 2. M2 level, streak, minutes and all logs are
+  kept. Runs on first load and is a no-op afterwards.
 - Questions are written when the session completes (decision: quitting mid-session discards it).
-- M1 tags: a `variance_read`, b `margin`/`cash`/`growth`, c `diagnosis`.
-- Progress: per module last 10 sessions (date, level, accuracy, median latency, gate); per tag (all modules):
-  attempts, accuracy, median latency, worst accuracy first.
-- Settings: Export CSV (two downloads), Import CSV (merge by ts + sessionId, no duplicates; file type detected from
-  header), Reset (two-tap confirm, removes only `crunch_` keys), app version and CACHE_VERSION.
+- M1 tags: see the question table in section 6 (`variance_read`, `margin`/`cash`/`growth`, `diagnosis`).
+- Progress: per module last 10 sessions (date, Stage for M1 / Level for M2 — old M1 sessions show "L# (old)",
+  accuracy, median latency, gate); per tag (all modules): attempts, accuracy, median latency, worst accuracy first.
+- Settings: Export CSV (two downloads; both have a `stage` column, blank for M2 and old rows), Import CSV (merge by
+  ts + sessionId, no duplicates; file type detected from header; a missing `stage` column is fine), Reset (two-tap
+  confirm, removes only `crunch_` keys), app version and CACHE_VERSION.
 
 ## 11. Tests (tests.js)
 Determinism; 500 seeds per archetype pass `validate()` (now also S&M = round(S&M% × revenue) except the
@@ -255,6 +330,13 @@ driver ranges, never the bounds:
 | Starting runway (budget, every burning dataset) | 15–36 mo | 15–36 mo |
 **Archetype test (v1.1.1)** — 500 seeds each, all 8 quarters: median quarterly churn % (churn / beg ARR) for B2C ≥ 2×
 the B2B median, and median expansion % for B2C < the B2B median.
+
+**M1 stage tests (v1.2)** — the stage table (rows, columns, times, questions) restated independently; for each stage
+1–6 and seeds 1–500 × both archetypes: the anomaly mix fits the stage, every displayed number (values, Var $, Var %,
+bps, coloring) ties to the full dataset, and every question answer matches an independent recomputation; stages 1–3
+never have two anomalies; re-roll is deterministic and walks seed+1; guided-scan markers use only visible rows in scan
+order; M1 gate on synthetic logs (Calibrating, Drill, Advance without latency, Hold, old stage-less rows ignored,
+window reset, bounds 1..6) and M2 still applies latency; migration of a v1.1.1 state (M1 → Stage 1, M2 unchanged).
 
 ## 12. Done criteria
 tests.html all PASS; local run works (both cards, full M1 + M2 sessions, logs persist, CSV export); SW caches the

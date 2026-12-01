@@ -1,7 +1,7 @@
 // Crunching engine: pure functions, no DOM.
 // Currency = integer $k. Percentages = decimals. See CLAUDE.md section 3.
 
-export const ENGINE_VERSION = '1.1.1';
+export const ENGINE_VERSION = '1.2.0';
 
 // ---------------------------------------------------------------- PRNG
 export function mulberry32(seed) {
@@ -483,9 +483,7 @@ export function safeGenerate(seed, archetype, warn = () => {}) {
 }
 
 // ---------------------------------------------------------------- timing / levels
-export const M1_FLASH_MS = [10000, 8000, 6000, 5000, 4000];
-export const M1_ANSWER_MS = 12000;
-export const M1_FLASHES = 5;
+export const M1_FLASHES = 5; // every stage; per-stage flash/answer times live in M1_STAGES
 export const M2_TIME_MS = [15000, 12000, 10000, 8000, 6000];
 export const M2_QUESTIONS = 8;
 export const GATE = { window: 20, drill: 0.60, advance: 0.85, latencyFrac: 0.70 };
@@ -499,21 +497,57 @@ export function median(arr) {
 export function mean(arr) { return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null; }
 
 // window: [{score, latencyMs}] (already the last <= 20 at the current level)
-export function evaluateGate(window, limitMs) {
+// latencyRule = false: accuracy-only gate (Module 1 stages; speed comes from the shrinking flash times).
+export function evaluateGate(window, limitMs, latencyRule = true) {
   const n = window.length;
   const accuracy = mean(window.map((q) => q.score));
   const medianMs = median(window.map((q) => q.latencyMs));
   let status;
   if (n < GATE.window) status = 'Calibrating';
   else if (accuracy < GATE.drill) status = 'Drill';
-  else if (accuracy >= GATE.advance && medianMs <= GATE.latencyFrac * limitMs) status = 'Advance';
+  else if (accuracy >= GATE.advance && (!latencyRule || medianMs <= GATE.latencyFrac * limitMs)) status = 'Advance';
   else status = 'Hold';
   return { status, n, accuracy, medianMs };
 }
-export function nextLevel(level, status) {
+export function nextLevel(level, status, max = 5) {
   if (status === 'Drill') return Math.max(1, level - 1);
-  if (status === 'Advance') return Math.min(5, level + 1);
+  if (status === 'Advance') return Math.min(max, level + 1);
   return level;
+}
+export const nextStage = (stage, status) => nextLevel(stage, status, M1_MAX_STAGE);
+// Gate window: last 20 scored questions of a module at the current level (M2) or stage (M1) since the last change.
+// M1 reads only rows with a stage (v1.2+); pre-v1.2 M1 rows have no stage and never count.
+export function gateWindow(qs, module, lvl, since) {
+  const at = module === 'm1' ? (q) => q.stage === lvl : (q) => q.level === lvl;
+  return qs.filter((q) => q.module === module && at(q) && q.ts >= since).slice(-GATE.window);
+}
+// M1: accuracy only. M2: accuracy + median latency <= 70% of the question limit.
+export function gateFor(module, window, limitMs) {
+  return module === 'm1' ? evaluateGate(window, null, false) : evaluateGate(window, limitMs);
+}
+
+// ---------------------------------------------------------------- state migration (pure)
+// Schema 2 (v1.2.0): levels.m1 holds the M1 STAGE (1-6). Old states (no schema) restart M1 at Stage 1 with a fresh
+// window; M2 level, streak, minutes and logs are untouched.
+export const STATE_SCHEMA = 2;
+export function migrateState(raw, now) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  const st = {
+    levels: { m1: 1, m2: 1, ...(s.levels || {}) },
+    streak: s.streak || 0,
+    lastPracticeDate: s.lastPracticeDate || null,
+    minutesByDate: s.minutesByDate || {},
+    levelSince: { m1: 0, m2: 0, ...(s.levelSince || {}) },
+    m1SeenStages: Array.isArray(s.m1SeenStages) ? s.m1SeenStages.slice() : [],
+    schema: s.schema || 1,
+  };
+  let migrated = false;
+  if (st.schema < STATE_SCHEMA) {
+    st.levels.m1 = 1; st.levelSince.m1 = now; st.m1SeenStages = []; st.schema = STATE_SCHEMA; migrated = true;
+  }
+  st.levels.m1 = Math.min(M1_MAX_STAGE, Math.max(1, st.levels.m1 | 0 || 1));
+  st.levels.m2 = Math.min(5, Math.max(1, st.levels.m2 | 0 || 1));
+  return { state: st, migrated };
 }
 
 // ---------------------------------------------------------------- scoring
@@ -571,19 +605,30 @@ export function chooseM1Metric(ds, r) {
     default: return 'end_arr';
   }
 }
-export function buildM1Questions(ds, qseed) {
+// The line that stands for an anomaly when only some rows are visible: its primary line if shown, else its first
+// visible highlighted line (churn_spike at Stage 5: NDR is hidden, Ending ARR stands in), else null.
+export function visiblePrimary(id, visible) {
+  const A = ANOMALIES[id];
+  if (!visible || visible.has(A.primary)) return A.primary;
+  return A.lines.find((l) => visible.has(l)) || null;
+}
+// visible: optional Set of row keys shown (Module 1 stage 5). Omitted = the full table (stage 6, v1.1 behaviour).
+export function buildM1Questions(ds, qseed, visible = null) {
   const r = mulberry32((qseed ^ 0xA5A5A5A5) >>> 0);
   const prim = ds.anomalies[0];
+  const primLine = visiblePrimary(prim.id, visible);
   const injected = ds.anomalies.map((a) => a.id);
   const blocked = new Set();
   for (const id of injected) { ANOMALIES[id].lines.forEach((l) => blocked.add(l)); ANOMALIES[id].downstream.forEach((l) => blocked.add(l)); }
   const otherPrimaries = shuffle(r, ANOMALY_IDS.filter((id) => !injected.includes(id)).map((id) => ANOMALIES[id].primary));
   const pool = [];
-  for (const k of [...otherPrimaries, ...shuffle(r, M1_FILLERS)]) if (!blocked.has(k) && !pool.includes(k) && k !== prim.primary) pool.push(k);
+  for (const k of [...otherPrimaries, ...shuffle(r, M1_FILLERS)]) {
+    if (!blocked.has(k) && !pool.includes(k) && k !== primLine && (!visible || visible.has(k))) pool.push(k);
+  }
   const qa = {
     id: 'a', qtype: 'biggest_miss', tag: 'variance_read', kind: 'mc', prompt: 'Which line drove the biggest miss?',
-    options: shuffle(r, [prim.primary, ...pool.slice(0, 3)]).map((k) => ({ key: k, label: ROW_LABEL[k] })),
-    answer: prim.primary, expectedUnit: 'choice',
+    options: shuffle(r, [primLine, ...pool.slice(0, 3)]).map((k) => ({ key: k, label: ROW_LABEL[k] })),
+    answer: primLine, expectedUnit: 'choice',
   };
   const metric = chooseM1Metric(ds, r);
   const M = M1_METRICS[metric];
@@ -595,6 +640,205 @@ export function buildM1Questions(ds, qseed) {
     answer: prim.id, expectedUnit: 'choice',
   };
   return [qa, qb, qc];
+}
+
+// ---------------------------------------------------------------- Module 1 stages (v1.2, CLAUDE.md section 6)
+const R_TOP = ['revenue', 'grossProfit', 'opIncome'];
+const R_MARGIN = ['revenue', 'grossProfit', 'gmPct', 'totalOpex', 'opIncome', 'opMarginPct'];
+const R_COST = ['revenue', 'hosting', 'support', 'grossProfit', 'gmPct', 'sm', 'rd', 'ga', 'totalOpex', 'opIncome', 'opMarginPct'];
+const R_FULL = [...R_COST, 'endARR', 'monthlyBurn', 'runway'];
+const C_AB = ['actual', 'budget'];
+const C_VAR = ['actual', 'budget', 'var', 'varPct'];
+export const COL_LABEL = { actual: 'Actual', budget: 'Budget', var: 'Var $', varPct: 'Var %', py: 'PY' };
+// color: 'tint' = tinted variance columns + material-only coloring; 'material' = material-only; 'full' = v1.1 coloring.
+export const M1_STAGES = [
+  { stage: 1, name: 'Top line', rows: R_TOP, cols: C_AB, flashMs: 15000, answerMs: 15000, nq: 2, color: 'tint', anomalies: null, maxAnomalies: 1 },
+  { stage: 2, name: 'Variance', rows: R_TOP, cols: C_VAR, flashMs: 15000, answerMs: 15000, nq: 2, color: 'tint', anomalies: null, maxAnomalies: 1 },
+  { stage: 3, name: 'Margins', rows: R_MARGIN, cols: C_VAR, flashMs: 12000, answerMs: 15000, nq: 2, color: 'tint', anomalies: null, maxAnomalies: 1 },
+  { stage: 4, name: 'Cost lines', rows: R_COST, cols: C_VAR, flashMs: 12000, answerMs: 12000, nq: 3, color: 'material',
+    anomalies: ['hosting_outgrowth', 'paid_search_inflation', 'hiring_pull_forward'], maxAnomalies: 2 },
+  { stage: 5, name: 'Full P&L', rows: R_FULL, cols: C_VAR, flashMs: 10000, answerMs: 12000, nq: 3, color: 'material', anomalies: null, maxAnomalies: 2 },
+  { stage: 6, name: 'Full + KPIs', rows: ROWS.map((r) => r.key), cols: [...C_VAR, 'py'], flashMs: 10000, answerMs: 12000, nq: 3, color: 'full', anomalies: null, maxAnomalies: 2 },
+];
+export const M1_MAX_STAGE = M1_STAGES.length;
+export const m1Stage = (n) => M1_STAGES[Math.min(M1_MAX_STAGE, Math.max(1, n | 0)) - 1];
+// What a learner newly sees when moving from stage n-1 to stage n (session summary on Advance).
+export function m1StageAdds(n) {
+  if (n <= 1 || n > M1_MAX_STAGE) return [];
+  const a = m1Stage(n - 1), b = m1Stage(n);
+  const rows = b.rows.filter((k) => !a.rows.includes(k)).map((k) => ROW_LABEL[k]);
+  const cols = b.cols.filter((c) => !a.cols.includes(c)).map((c) => `the ${COL_LABEL[c]} column`);
+  return [...rows, ...cols];
+}
+
+export const MATERIAL = { pct: 3, bps: 50 }; // stages 1-5: only |Var %| >= 3% or |bps| >= 50 get colored
+export const ON_PLAN = { within: 1, clearBelow: 0.5, clearAbove: 1.5 }; // % of |budget|
+export const CLEAR_RATIO = 1.25; // the winning $ miss must be >= 1.25x the runner-up
+export const COST_LINES = ['hosting', 'support', 'sm', 'rd', 'ga'];
+export const COST_LINE_OF = { hosting_outgrowth: 'hosting', paid_search_inflation: 'sm', hiring_pull_forward: 'rd' };
+const num1 = (x) => { const v = Number(x.toFixed(1)); return v === 0 ? 0 : v; };
+
+// The stage's table exactly as displayed. d* fields are the numbers a learner can read: $k at display precision
+// (dispK), % at 0.1, bps integer, months at 0.1. At Stage 1 (no variance columns) dVar = shown actual - shown budget.
+export function m1StageView(ds, stage) {
+  const st = m1Stage(stage);
+  const showVar = st.cols.includes('var');
+  return st.rows.map((key) => {
+    const r = ds.bva.find((x) => x.key === key);
+    const v = { key, label: r.label, kind: r.kind, dir: r.dir, actual: r.actual, budget: r.budget, py: r.py,
+      var: r.var, varPct: r.varPct, varBps: r.varBps, dA: null, dB: null, dVar: null, dVarPct: null, dBps: null, tone: 0 };
+    if (r.kind === 'usd') {
+      v.dA = dispK(r.actual); v.dB = dispK(r.budget);
+      if (showVar) { v.dVar = dispK(r.var); v.dVarPct = r.varPct == null ? null : num1(r.varPct * 100); }
+      else { v.dVar = v.dA - v.dB; v.dVarPct = v.dB !== 0 ? v.dVar / Math.abs(v.dB) * 100 : null; }
+    } else if (r.kind === 'pct') {
+      v.dA = r.actual == null ? null : num1(r.actual * 100); v.dB = r.budget == null ? null : num1(r.budget * 100);
+      v.dBps = r.varBps == null ? null : Math.round(r.varBps) || 0;
+    } else {
+      v.dA = r.actual == null ? null : num1(r.actual); v.dB = r.budget == null ? null : num1(r.budget);
+      v.dVar = r.var == null ? null : num1(r.var);
+    }
+    if (st.color === 'full') v.tone = r.fav;
+    else if (showVar) {
+      let material = false;
+      if (r.kind === 'usd') material = v.dVarPct != null && Math.abs(v.dVarPct) >= MATERIAL.pct;
+      else if (r.kind === 'pct') material = v.dBps != null && Math.abs(v.dBps) >= MATERIAL.bps;
+      else material = v.dVar != null && v.dB != null && v.dB !== 0 && Math.abs(v.dVar / v.dB) * 100 >= MATERIAL.pct;
+      v.tone = material ? Math.sign(r.var) * r.dir : 0;
+    }
+    return v;
+  });
+}
+
+// 'beat' | 'missed' | 'on_plan' (within 1%), or null when the % is too close to the 1% line to call at a glance.
+export function planCall(dVarPct) {
+  if (dVarPct == null) return null;
+  const a = Math.abs(dVarPct);
+  if (a <= ON_PLAN.clearBelow) return 'on_plan';
+  if (a < ON_PLAN.clearAbove) return null;
+  return dVarPct > 0 ? 'beat' : 'missed';
+}
+// Largest $ miss among rows (dVar < 0), or null when the runner-up is too close.
+function clearBiggestMiss(rows) {
+  const misses = rows.filter((v) => v.dVar < 0).sort((a, b) => a.dVar - b.dVar);
+  if (!misses.length) return { key: null };
+  if (misses.length > 1 && Math.abs(misses[0].dVar) < CLEAR_RATIO * Math.abs(misses[1].dVar)) return null;
+  return misses[0];
+}
+const PLAN_OPTS = [{ key: 'beat', label: 'Beat' }, { key: 'missed', label: 'Missed' }, { key: 'on_plan', label: 'On plan (within 1%)' }];
+export const DRIVER_OPTS = [{ key: 'gp', label: 'Gross profit' }, { key: 'opex', label: 'Opex' }, { key: 'both', label: 'Both' }, { key: 'neither', label: 'Neither (no miss)' }];
+
+// Questions for one flash at a stage, or null when the dataset does not fit the stage (wrong anomaly mix, or an
+// answer too close to call from the displayed numbers). Every answer is computed from the displayed values.
+export function buildM1StageQuestions(ds, stage, qseed) {
+  const st = m1Stage(stage);
+  if (ds.anomalies.length > st.maxAnomalies) return null;
+  if (st.anomalies && !ds.anomalies.every((a) => st.anomalies.includes(a.id))) return null;
+  if (stage >= 5) return buildM1Questions(ds, qseed, stage === 5 ? new Set(st.rows) : null);
+  const r = mulberry32((qseed ^ 0x3C6EF372) >>> 0);
+  const view = m1StageView(ds, stage);
+  const row = Object.fromEntries(view.map((v) => [v.key, v]));
+  const mc = (id, qtype, tag, prompt, options, answer) => ({ id, qtype, tag, kind: 'mc', prompt, options, answer, expectedUnit: 'choice' });
+  const numeric = (id, qtype, tag, prompt, answer, unit) => ({ id, qtype, tag, kind: 'numeric', prompt, answer, expectedUnit: unit });
+  const topRows = R_TOP.map((k) => row[k]);
+
+  if (stage === 1) {
+    const calls = topRows.map((v) => planCall(v.dVarPct));
+    if (calls.includes(null)) return null;
+    const missed = topRows.filter((v, i) => calls[i] === 'missed');
+    const top = clearBiggestMiss(missed);
+    if (!top) return null;
+    const answer = top.key || 'none';
+    return [
+      mc('a', 'biggest_miss_top', 'variance_read', 'Which line missed budget by the most (in $)?',
+        [...topRows.map((v) => ({ key: v.key, label: ROW_LABEL[v.key] })), { key: 'none', label: 'All on plan (no miss)' }], answer),
+      mc('b', 'opinc_vs_plan', 'variance_read', 'Operating income vs budget?', PLAN_OPTS, planCall(row.opIncome.dVarPct)),
+    ];
+  }
+  if (stage === 2) {
+    const top = clearBiggestMiss(topRows);
+    if (!top || !top.key || planCall(top.dVarPct) !== 'missed') return null;
+    return [
+      mc('a', 'biggest_miss_top', 'variance_read', 'Which line missed budget by the most (in $)?',
+        topRows.map((v) => ({ key: v.key, label: ROW_LABEL[v.key] })), top.key),
+      numeric('b', 'var_pct', 'variance_read', `${ROW_LABEL[top.key]}: Var % vs budget?`, top.dVarPct, '%'),
+    ];
+  }
+  if (stage === 3) {
+    const bps = row.gmPct.dBps;
+    if (bps == null || Math.abs(bps) < 10) return null;
+    const call = planCall(row.opIncome.dVarPct);
+    if (call == null) return null;
+    let answer = 'neither';
+    if (call === 'missed') {
+      const gp = Math.max(0, -row.grossProfit.dVar), ox = Math.max(0, row.totalOpex.dVar);
+      if (gp + ox <= 0) return null;
+      const share = Math.min(gp, ox) / (gp + ox);
+      if (share <= 0.15) answer = gp > ox ? 'gp' : 'opex';
+      else if (share >= 0.35) answer = 'both';
+      else return null;
+    }
+    return [
+      numeric('a', 'gm_bps', 'margin', 'GM % variance vs budget, in bps?', bps, 'bps'),
+      mc('b', 'opinc_driver', 'diagnosis', 'What drove the Operating Income miss?', DRIVER_OPTS, answer),
+    ];
+  }
+  // stage 4: the biggest cost overrun must be the cost line of the biggest anomaly
+  const prim = ds.anomalies[0];
+  const costs = COST_LINES.map((k) => row[k]).sort((a, b) => b.dVar - a.dVar);
+  const top = costs[0];
+  if (top.key !== COST_LINE_OF[prim.id] || !(top.dVar > 0) || top.dVar < CLEAR_RATIO * Math.max(0, costs[1].dVar)) return null;
+  const injected = ds.anomalies.map((a) => a.id);
+  const blocked = new Set(injected.flatMap((id) => ANOMALIES[id].lines));
+  const pool = shuffle(r, COST_LINES.filter((k) => k !== top.key && !blocked.has(k))).slice(0, 3);
+  const qa = mc('a', 'biggest_cost_miss', 'variance_read', 'Which cost line drove the biggest miss?',
+    shuffle(r, [top.key, ...pool]).map((k) => ({ key: k, label: ROW_LABEL[k] })), top.key);
+  const useBps = prim.id === 'hosting_outgrowth' && r() < 0.5;
+  const qb = useBps
+    ? numeric('b', 'gm_bps', 'margin', 'GM % variance vs budget, in bps?', row.gmPct.dBps, 'bps')
+    : numeric('b', 'cost_var', 'margin', `${ROW_LABEL[top.key]} variance vs budget (Var $)?`, top.dVar, '$k');
+  const s4 = st.anomalies.filter((id) => !injected.includes(id));
+  const rest = ANOMALY_IDS.filter((id) => !injected.includes(id) && !s4.includes(id));
+  const wrong = [...shuffle(r, s4), ...shuffle(r, rest)].slice(0, 3);
+  const qc = mc('c', 'root_cause', 'diagnosis', 'What is the root cause?',
+    shuffle(r, [prim.id, ...wrong]).map((id) => ({ key: id, label: ANOMALIES[id].rootCause })), prim.id);
+  return [qa, qb, qc];
+}
+
+// Deterministic re-roll: seed, seed+1, ... until the dataset fits the stage. gen is injectable (tests memoize it).
+export function generateForStage(seed, archetype, stage, gen = safeGenerate) {
+  let s = seed >>> 0;
+  for (let i = 0; i < 2000; i++) {
+    const ds = gen(s, archetype);
+    const questions = buildM1StageQuestions(ds, stage, ds.seed);
+    if (questions) return { ds, questions, rerolls: i, stage };
+    s = (ds.seed + 1) >>> 0;
+  }
+  throw new Error(`No dataset fits stage ${stage} from seed ${seed}`);
+}
+
+// Guided-scan markers (numbered scan order) for the rows visible at a stage.
+// col: which cell carries the marker ('label' | 'actual' | 'var' | 'varPct').
+export function m1GuideMarkers(view, stage) {
+  const st = m1Stage(stage);
+  const has = (k) => view.some((v) => v.key === k);
+  const showVar = st.cols.includes('var');
+  const out = [];
+  out.push(showVar
+    ? { n: 1, key: 'revenue', col: 'varPct', caption: 'Revenue Var %: did the top line land? Under 1% means look lower down.' }
+    : { n: 1, key: 'revenue', col: 'label', caption: 'Revenue, Actual vs Budget: did the top line land?' });
+  out.push(has('gmPct')
+    ? { n: 2, key: 'gmPct', col: 'label', caption: 'GM %: is cost of revenue eating the margin?' }
+    : { n: 2, key: 'grossProfit', col: 'label', caption: 'Gross Profit: did the margin hold after cost of revenue?' });
+  out.push({ n: 3, key: 'opIncome', col: 'label', caption: 'Operating Income: how much of the miss reached the bottom line?' });
+  if (showVar) {
+    const red = view.filter((v) => v.tone < 0);
+    const usd = red.filter((v) => v.kind === 'usd').sort((a, b) => Math.abs(b.dVar) - Math.abs(a.dVar));
+    const pct = red.filter((v) => v.kind === 'pct').sort((a, b) => Math.abs(b.dBps) - Math.abs(a.dBps));
+    const big = usd[0] || pct[0];
+    if (big) out.push({ n: 4, key: big.key, col: 'var', caption: `Biggest red cell (${big.label}): the line to explain first.` });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- Module 2 templates

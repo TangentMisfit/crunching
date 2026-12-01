@@ -81,6 +81,18 @@
     table.pl { font-size: 15px; }
     table.pl th, table.pl td { padding: 5px 10px; }
   }
+  /* M1 stages: few rows at stages 1-3, so use the space (higher specificity beats the landscape rule) */
+  table.pl.s1 { font-size: clamp(16px, 5.4vw, 26px); }
+  table.pl.s2, table.pl.s3 { font-size: clamp(13px, 3.6vw, 20px); }
+  table.pl.s1 th, table.pl.s1 td, table.pl.s2 th, table.pl.s2 td, table.pl.s3 th, table.pl.s3 td { padding: 7px 3px; }
+  table.pl.tint tr:not(.hl) td.v { background: rgba(76, 194, 255, .07); }
+  table.pl td.neu { color: var(--muted); }
+  .mk { display: inline-flex; align-items: center; justify-content: center; min-width: 1.35em; height: 1.35em; margin-right: 4px;
+    border-radius: 999px; background: var(--accent); color: #04121b; font: 700 .72em/1 system-ui, sans-serif; vertical-align: .1em; }
+  .guide { list-style: none; padding: 0; margin: 14px 0; }
+  .guide li { display: flex; gap: 8px; align-items: baseline; padding: 6px 0; font-size: 15px; border-bottom: 1px solid var(--line); }
+  .guide li .mk { font-size: 13px; flex: none; }
+  .link { display: block; width: 100%; min-height: 48px; margin-top: 4px; background: none; border: 0; color: var(--accent); font-size: 15px; text-decoration: underline; }
 
   .prompt { font-size: 19px; line-height: 1.4; margin: 6px 0 14px; }
   .unit-hint { font-size: 14px; color: var(--muted); margin: -6px 0 10px; }

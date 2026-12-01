@@ -314,6 +314,216 @@ export function runTests() {
     return Object.entries(counts).map(([k, v]) => `${k}:${v}`).join(' ');
   });
 
+  // ---------------------------------------------------------------- M1 stages (v1.2)
+  // Independent restatement of the stage spec (CLAUDE.md section 6); deliberately not read from engine constants.
+  const TOP = ['revenue', 'grossProfit', 'opIncome'];
+  const COST = ['hosting', 'support', 'sm', 'rd', 'ga'];
+  const S4R = ['revenue', 'hosting', 'support', 'grossProfit', 'gmPct', 'sm', 'rd', 'ga', 'totalOpex', 'opIncome', 'opMarginPct'];
+  const SPEC = {
+    1: { rows: TOP, cols: ['actual', 'budget'], flash: 15, answer: 15, nq: 2 },
+    2: { rows: TOP, cols: ['actual', 'budget', 'var', 'varPct'], flash: 15, answer: 15, nq: 2 },
+    3: { rows: ['revenue', 'grossProfit', 'gmPct', 'totalOpex', 'opIncome', 'opMarginPct'], cols: ['actual', 'budget', 'var', 'varPct'], flash: 12, answer: 15, nq: 2 },
+    4: { rows: S4R, cols: ['actual', 'budget', 'var', 'varPct'], flash: 12, answer: 12, nq: 3 },
+    5: { rows: [...S4R, 'endARR', 'monthlyBurn', 'runway'], cols: ['actual', 'budget', 'var', 'varPct'], flash: 10, answer: 12, nq: 3 },
+    6: { rows: ['revenue', 'hosting', 'support', 'grossProfit', 'gmPct', 'sm', 'rd', 'ga', 'totalOpex', 'opIncome', 'opMarginPct',
+      'endARR', 'ndr', 'monthlyBurn', 'endCash', 'runway'], cols: ['actual', 'budget', 'var', 'varPct', 'py'], flash: 10, answer: 12, nq: 3 },
+  };
+  const COST_OF = { hosting_outgrowth: 'hosting', paid_search_inflation: 'sm', hiring_pull_forward: 'rd' };
+  const z = (x) => (x === 0 ? 0 : x);
+  const dk = (v) => z(Math.abs(Math.round(v)) >= 1000 ? Math.round(v / 100) * 100 : Math.round(v));
+  const p1 = (x) => z(Number(x.toFixed(1)));
+  const call = (p) => (Math.abs(p) <= 0.5 ? 'on_plan' : Math.abs(p) < 1.5 ? 'AMBIGUOUS' : p > 0 ? 'beat' : 'missed');
+  const memo = new Map();
+  const gen = (s, a) => { const k = `${s}|${a}`; if (!memo.has(k)) memo.set(k, E.safeGenerate(s, a)); return memo.get(k); };
+  const stageRuns = {};
+  for (let st = 1; st <= 6; st++) {
+    stageRuns[st] = [];
+    for (const arch of ['B2B', 'B2C']) for (let s = 1; s <= SEEDS; s++) stageRuns[st].push(E.generateForStage(s, arch, st, gen));
+  }
+
+  test('Stages: table spec (rows, columns, flash/answer seconds, questions per flash)', () => {
+    for (let st = 1; st <= 6; st++) {
+      const S = E.m1Stage(st), X = SPEC[st];
+      assert(S.rows.join() === X.rows.join(), `stage ${st} rows ${S.rows.join()}`);
+      assert(S.cols.join() === X.cols.join(), `stage ${st} cols`);
+      assert(S.flashMs === X.flash * 1000 && S.answerMs === X.answer * 1000 && S.nq === X.nq, `stage ${st} timing/nq`);
+    }
+    assert(E.M1_FLASHES === 5, 'session = 5 flashes');
+    assert(E.m1StageAdds(2).join() === 'the Var $ column,the Var % column', `adds 2: ${E.m1StageAdds(2)}`);
+    assert(E.m1StageAdds(6).join() === 'NDR (TTM),Ending Cash,the PY column', `adds 6: ${E.m1StageAdds(6)}`);
+  });
+
+  for (let st = 1; st <= 6; st++) {
+    test(`Stage ${st}: ${SEEDS} seeds x 2 archetypes — anomaly fits, displayed numbers tie out, answers recomputed`, () => {
+      let rerolls = 0;
+      const ans = {};
+      for (const run of stageRuns[st]) {
+        const { ds, questions: qs } = run;
+        const m = `stage ${st} seed ${ds.seed} ${ds.archetype}`;
+        rerolls += run.rerolls;
+        assert(E.validate(ds).length === 0, `${m} validate`);
+        const A = ds.quarters[7], B = ds.budget, PY = ds.quarters[3];
+        const vis = new Set(SPEC[st].rows);
+        const showVar = st >= 2;
+        // ---- displayed numbers tie to the full dataset
+        const view = E.m1StageView(ds, st);
+        assert(view.map((v) => v.key).join() === SPEC[st].rows.join(), `${m} view rows`);
+        for (const v of view) {
+          const a = A[v.key], b = B[v.key];
+          assert(v.actual === a && v.budget === b && v.py === PY[v.key], `${m} ${v.key} values`);
+          if (v.kind === 'usd') {
+            assert(v.var === a - b && v.dA === dk(a) && v.dB === dk(b), `${m} ${v.key} usd`);
+            if (showVar) {
+              assert(v.dVar === dk(a - b) && v.dVarPct === (b !== 0 ? p1((a - b) / Math.abs(b) * 100) : null), `${m} ${v.key} var`);
+              assert(E.fmtUSD(v.var) === E.fmtUSD(v.dVar), `${m} ${v.key} displayed var string`);
+              assert(E.fmtSignedPct(v.varPct) === (v.dVarPct == null ? '' : v.dVarPct === 0 ? '0.0%' : `${v.dVarPct > 0 ? '+' : '−'}${Math.abs(v.dVarPct).toFixed(1)}%`), `${m} ${v.key} var% string`);
+            } else assert(v.dVar === dk(a) - dk(b), `${m} ${v.key} stage-1 gap`);
+          } else if (v.kind === 'pct') {
+            assert(v.dA === p1(a * 100) && v.dBps === z(Math.round((a - b) * 10000)), `${m} ${v.key} pct`);
+          } else if (a != null && b != null) assert(v.dVar === p1(a - b), `${m} runway var`);
+          // coloring: stages 1-5 material-only
+          if (st <= 5 && showVar) {
+            const mat = v.kind === 'usd' ? Math.abs(v.dVarPct) >= 3 : v.kind === 'pct' ? Math.abs(v.dBps) >= 50
+              : (v.dVar != null && v.dB ? Math.abs(v.dVar / v.dB) >= 0.03 : false);
+            assert(v.tone === (mat ? Math.sign(v.var) * v.dir : 0), `${m} ${v.key} tone`);
+          }
+          if (st === 6) assert(v.tone === ds.bva.find((r) => r.key === v.key).fav, `${m} stage-6 tone`);
+        }
+        // ---- anomaly mix
+        if (st <= 3) assert(ds.anomalies.length === 1, `${m} two anomalies`);
+        if (st === 4) assert(ds.anomalies.every((x) => COST_OF[x.id]), `${m} anomaly ${ds.anomalies.map((x) => x.id)}`);
+        assert(qs.length === SPEC[st].nq, `${m} nq`);
+        for (const q of qs) {
+          if (q.kind === 'mc') {
+            assert(new Set(q.options.map((o) => o.key)).size === q.options.length && q.options.some((o) => o.key === q.answer), `${m} ${q.id} options`);
+            ans[`${q.qtype}:${q.answer}`] = (ans[`${q.qtype}:${q.answer}`] || 0) + 1;
+          } else assert(Number.isFinite(q.answer) && E.scoreNumeric(q.answer, q.expectedUnit, q.answer, q.expectedUnit).score === 1, `${m} ${q.id} numeric answer`);
+        }
+        // ---- answers by independent recomputation
+        const row = (k) => { const a = A[k], b = B[k]; return { k, d: dk(a - b), p: p1((a - b) / Math.abs(b) * 100) }; };
+        if (st === 1) {
+          const r1 = TOP.map((k) => { const d = dk(A[k]) - dk(B[k]); return { k, d, p: d / Math.abs(dk(B[k])) * 100 }; });
+          assert(r1.every((x) => call(x.p) !== 'AMBIGUOUS'), `${m} ambiguous 1% call slipped through`);
+          const miss = r1.filter((x) => call(x.p) === 'missed').sort((x, y) => x.d - y.d);
+          if (miss.length > 1) assert(Math.abs(miss[0].d) >= 1.25 * Math.abs(miss[1].d), `${m} unclear winner`);
+          assert(qs[0].answer === (miss.length ? miss[0].k : 'none'), `${m} a: ${qs[0].answer}`);
+          assert(qs[0].options.map((o) => o.key).join() === 'revenue,grossProfit,opIncome,none', `${m} a options`);
+          assert(qs[1].answer === call(r1[2].p), `${m} b: ${qs[1].answer}`);
+        }
+        if (st === 2) {
+          const r2 = TOP.map(row);
+          const neg = r2.filter((x) => x.d < 0).sort((x, y) => x.d - y.d);
+          assert(neg.length >= 1 && call(neg[0].p) === 'missed', `${m} no clear miss`);
+          if (neg.length > 1) assert(Math.abs(neg[0].d) >= 1.25 * Math.abs(neg[1].d), `${m} unclear winner`);
+          assert(qs[0].answer === neg[0].k && qs[0].options.length === 3, `${m} a`);
+          near(qs[1].answer, neg[0].p, 1e-12, `${m} b var%`);
+          assert(qs[1].expectedUnit === '%', `${m} b unit`);
+        }
+        if (st === 3) {
+          const bps = z(Math.round((A.grossProfit / A.revenue - B.grossProfit / B.revenue) * 10000));
+          assert(qs[0].answer === bps && qs[0].expectedUnit === 'bps' && Math.abs(bps) >= 10, `${m} a bps`);
+          const oi = row('opIncome');
+          let exp = 'neither';
+          assert(call(oi.p) !== 'AMBIGUOUS', `${m} ambiguous op income`);
+          if (call(oi.p) === 'missed') {
+            const gp = Math.max(0, -row('grossProfit').d), ox = Math.max(0, row('totalOpex').d);
+            const sh = Math.min(gp, ox) / (gp + ox);
+            assert(sh <= 0.15 || sh >= 0.35, `${m} ambiguous driver share ${sh}`);
+            exp = sh >= 0.35 ? 'both' : gp > ox ? 'gp' : 'opex';
+          }
+          assert(qs[1].answer === exp, `${m} b driver ${qs[1].answer} vs ${exp}`);
+          assert(qs[1].options.map((o) => o.key).join() === 'gp,opex,both,neither', `${m} b options`);
+        }
+        if (st === 4) {
+          const c = COST.map(row).sort((x, y) => y.d - x.d);
+          const prim = ds.anomalies[0];
+          assert(c[0].k === COST_OF[prim.id] && c[0].d > 0 && c[0].d >= 1.25 * Math.max(0, c[1].d), `${m} biggest cost overrun`);
+          assert(qs[0].answer === c[0].k && qs[0].options.length === 4 && qs[0].options.every((o) => COST.includes(o.key)), `${m} a`);
+          const hit = new Set(ds.anomalies.flatMap((x) => x.lines));
+          assert(qs[0].options.filter((o) => hit.has(o.key)).length === 1, `${m} a distractor is an anomaly line`);
+          const exp = qs[1].qtype === 'gm_bps' ? z(Math.round((A.grossProfit / A.revenue - B.grossProfit / B.revenue) * 10000)) : c[0].d;
+          assert(qs[1].qtype === 'cost_var' || prim.id === 'hosting_outgrowth', `${m} b gm_bps only for hosting`);
+          assert(qs[1].answer === exp && qs[1].expectedUnit === (qs[1].qtype === 'gm_bps' ? 'bps' : '$k'), `${m} b`);
+          assert(qs[2].answer === prim.id && qs[2].options.length === 4, `${m} c`);
+          assert(qs[2].options.filter((o) => ds.anomalies.some((x) => x.id === o.key)).length === 1, `${m} c two injected`);
+        }
+        if (st >= 5) {
+          const prim = ds.anomalies[0];
+          const P = E.ANOMALIES[prim.id];
+          const line = vis.has(P.primary) ? P.primary : P.lines.find((l) => vis.has(l));
+          assert(qs[0].answer === line && qs[0].options.length === 4 && qs[0].options.every((o) => vis.has(o.key)), `${m} a ${qs[0].answer}`);
+          if (st === 5 && prim.id === 'churn_spike') assert(line === 'endARR', `${m} churn stand-in`);
+          const ind = {
+            gm_bps: Math.round((A.grossProfit / A.revenue - B.grossProfit / B.revenue) * 10000),
+            opinc_var: dk(A.opIncome - B.opIncome),
+            burn_annual: dk(Math.max(0, -A.fcf) / 3) * 12 / 1000,
+            runway: A.fcf < 0 ? Math.round(A.endCash / (-A.fcf / 3) * 10) / 10 : null,
+            end_arr: dk(A.endARR) / 1000,
+          }[qs[1].qtype];
+          near(qs[1].answer, ind, 1e-9, `${m} b ${qs[1].qtype}`);
+          assert(qs[2].answer === prim.id, `${m} c`);
+          if (st === 6) assert(JSON.stringify(qs) === JSON.stringify(E.buildM1Questions(ds, ds.seed)), `${m} stage 6 = full builder`);
+        }
+      }
+      const n = stageRuns[st].length;
+      const top = Object.entries(ans).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([k, v]) => `${k}:${v}`).join(' ');
+      return `${n} flashes, avg re-rolls ${(rerolls / n).toFixed(2)}; top MC answers ${top}`;
+    });
+  }
+  test('Stages 1-3 never have two anomalies; stage 4 only hosting / paid search / hiring', () => {
+    for (let st = 1; st <= 3; st++) for (const r of stageRuns[st]) assert(r.ds.anomalies.length === 1, `stage ${st} seed ${r.ds.seed}`);
+    for (const r of stageRuns[4]) assert(r.ds.anomalies.every((a) => COST_OF[a.id]), `stage 4 seed ${r.ds.seed}`);
+    const pairs4 = stageRuns[4].filter((r) => r.ds.anomalies.length === 2).length;
+    return `stage-4 datasets with two anomalies: ${pairs4}/${stageRuns[4].length}`;
+  });
+  test('Stages: re-roll is deterministic (same seed + stage -> same dataset and questions)', () => {
+    for (let st = 1; st <= 6; st++) for (const arch of ['B2B', 'B2C']) for (const s of [1, 77, 4242, 4294967290]) {
+      const a = E.generateForStage(s, arch, st), b = E.generateForStage(s, arch, st);
+      assert(JSON.stringify(a) === JSON.stringify(b), `stage ${st} ${arch} seed ${s}`);
+      assert(a.ds.seed === ((s + a.rerolls) >>> 0), `stage ${st} ${arch} seed ${s}: re-rolls walk seed+1`);
+    }
+  });
+  test('Stages: guided-scan markers follow the scan order and only use visible rows', () => {
+    for (let st = 1; st <= 6; st++) for (const r of stageRuns[st].slice(0, 100)) {
+      const view = E.m1StageView(r.ds, st);
+      const mk = E.m1GuideMarkers(view, st);
+      const keys = new Set(view.map((v) => v.key));
+      assert(mk.every((x) => keys.has(x.key)), `stage ${st} marker on hidden row`);
+      assert(mk.map((x) => x.n).join() === [1, 2, 3, 4].slice(0, mk.length).join(), `stage ${st} order`);
+      assert(mk[0].key === 'revenue' && mk[2].key === 'opIncome', `stage ${st} markers 1/3`);
+      assert(mk[1].key === (st >= 3 ? 'gmPct' : 'grossProfit'), `stage ${st} marker 2`);
+      if (st === 1) assert(mk.length === 3, 'stage 1 has no variance columns, so no red-cell marker');
+      if (mk[3]) assert(view.find((v) => v.key === mk[3].key).tone < 0, `stage ${st} marker 4 not red`);
+    }
+  });
+  test('M1 gates: synthetic logs (stage window, accuracy only, old rows ignored, bounds 1..6)', () => {
+    const rows = (n, score, stage, ts0 = 1000, lat = 60000) => Array.from({ length: n }, (_, i) => ({ module: 'm1', stage, level: null, ts: ts0 + i, score, latencyMs: lat }));
+    const old = Array.from({ length: 30 }, (_, i) => ({ module: 'm1', level: 2, ts: 500 + i, score: 1, latencyMs: 1000 })); // v1.1.1 rows, no stage
+    const g = (qs, stage, since = 0) => E.gateFor('m1', E.gateWindow(qs, 'm1', stage, since), 12000).status;
+    assert(g([...old, ...rows(19, 1, 2)], 2) === 'Calibrating', 'old rows must not fill the window');
+    assert(g([...old, ...rows(20, 0.5, 2)], 2) === 'Drill', 'drill');
+    assert(g(rows(20, 0.9, 2, 1000, 99999), 2) === 'Advance', 'advance ignores latency');
+    assert(g(rows(20, 0.8, 2), 2) === 'Hold', 'hold');
+    assert(g([...rows(20, 0.2, 3), ...rows(20, 1, 2, 5000)], 2) === 'Advance', 'other stage ignored');
+    assert(g(rows(20, 1, 2, 1000), 2, 2000) === 'Calibrating', 'levelSince resets the window');
+    assert(g([...rows(10, 0, 2), ...rows(20, 1, 2, 2000)], 2) === 'Advance', 'only the last 20 count');
+    assert(E.nextStage(1, 'Drill') === 1 && E.nextStage(6, 'Advance') === 6, 'bounds');
+    assert(E.nextStage(5, 'Advance') === 6 && E.nextStage(3, 'Drill') === 2 && E.nextStage(4, 'Hold') === 4 && E.nextStage(4, 'Calibrating') === 4, 'moves');
+    assert(E.gateFor('m2', rows(20, 0.9, null, 0, 99999).map((q) => ({ ...q, module: 'm2' })), 12000).status === 'Hold', 'M2 keeps the latency rule');
+  });
+  test('Migration: a v1.1.1 state loads with M1 at Stage 1, M2 level unchanged', () => {
+    const v111 = { levels: { m1: 4, m2: 3 }, streak: 6, lastPracticeDate: '2026-11-30', minutesByDate: { '2026-11-30': 12.5 }, levelSince: { m1: 111, m2: 222 } };
+    const { state, migrated } = E.migrateState(JSON.parse(JSON.stringify(v111)), 999);
+    assert(migrated && state.levels.m1 === 1 && state.levels.m2 === 3, `levels ${JSON.stringify(state.levels)}`);
+    assert(state.levelSince.m1 === 999 && state.levelSince.m2 === 222, 'levelSince');
+    assert(state.streak === 6 && state.lastPracticeDate === '2026-11-30' && state.minutesByDate['2026-11-30'] === 12.5, 'streak/minutes kept');
+    assert(state.schema === 2 && Array.isArray(state.m1SeenStages) && state.m1SeenStages.length === 0, 'schema/seen');
+    const again = E.migrateState({ ...state, levels: { m1: 5, m2: 3 }, m1SeenStages: [1, 2] }, 5000);
+    assert(!again.migrated && again.state.levels.m1 === 5 && again.state.levelSince.m1 === 999 && again.state.m1SeenStages.join() === '1,2', 'second load is a no-op');
+    const fresh = E.migrateState(null, 7);
+    assert(fresh.state.levels.m1 === 1 && fresh.state.levels.m2 === 1, 'fresh install');
+  });
+
   // ---------------------------------------------------------------- M2 builders
   test('M2 builders: answers match independent recomputation from the dataset', () => {
     let n = 0;

@@ -14,15 +14,11 @@ function load(key, def) {
 function save(key, v) {
   try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { console.warn('Crunching: save failed', e); }
 }
+// levels.m1 holds the M1 STAGE (1-6) since v1.2 (schema 2); migrateState restarts old states at Stage 1.
 function getState() {
-  const s = load(K.ST, {}) || {};
-  return {
-    levels: { m1: 1, m2: 1, ...(s.levels || {}) },
-    streak: s.streak || 0,
-    lastPracticeDate: s.lastPracticeDate || null,
-    minutesByDate: s.minutesByDate || {},
-    levelSince: { m1: 0, m2: 0, ...(s.levelSince || {}) },
-  };
+  const { state, migrated } = E.migrateState(load(K.ST, null), Date.now());
+  if (migrated) save(K.ST, state);
+  return state;
 }
 
 // ------------------------------------------------------------------ utils
@@ -37,10 +33,10 @@ const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2
 const pct0 = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
 const secs = (ms) => (ms == null ? '—' : `${(ms / 1000).toFixed(1)}s`);
 const randArch = () => (Math.random() < 0.5 ? 'B2B' : 'B2C');
-const limitFor = (m, lvl) => (m === 'm1' ? E.M1_ANSWER_MS : E.M2_TIME_MS[lvl - 1]);
-function windowFor(qs, m, lvl, since) {
-  return qs.filter((q) => q.module === m && q.level === lvl && q.ts >= since).slice(-E.GATE.window);
-}
+const limitFor = (m, lvl) => (m === 'm1' ? E.m1Stage(lvl).answerMs : E.M2_TIME_MS[lvl - 1]);
+const windowFor = E.gateWindow;
+const gateFor = (m, win, lvl) => E.gateFor(m, win, limitFor(m, lvl));
+const lvlTag = (m, lvl) => (m === 'm1' ? `Stage ${lvl}: ${E.m1Stage(lvl).name}` : `L${lvl}`);
 function currentStreak(st) {
   return st.lastPracticeDate === today() || st.lastPracticeDate === yesterday() ? st.streak : 0;
 }
@@ -105,14 +101,15 @@ function renderTrain() {
   const mins = Math.round(st.minutesByDate[today()] || 0);
   const card = (m, desc) => {
     const lvl = st.levels[m];
-    const g = E.evaluateGate(windowFor(qs, m, lvl, st.levelSince[m]), limitFor(m, lvl));
+    const g = gateFor(m, windowFor(qs, m, lvl, st.levelSince[m]), lvl);
     return `<div class="card">
-      <div class="card-h"><h2>${MODULE_NAME[m]}</h2><span class="lvl">L${lvl}</span></div>
+      <div class="card-h"><h2>${MODULE_NAME[m]}</h2><span class="lvl">${esc(lvlTag(m, lvl))}</span></div>
       <p>${desc}</p>
       <div class="row-stats"><span class="badge b-${g.status}">${g.status}</span>
         <span>Acc <b class="num">${pct0(g.accuracy)}</b></span><span>Median <b class="num">${secs(g.medianMs)}</b></span>
         <span class="num">${g.n}/${E.GATE.window}</span></div>
-      <button class="btn" data-start="${m}">Start</button></div>`;
+      <button class="btn" data-start="${m}">Start</button>
+      ${m === 'm1' ? '<button class="link" data-guide>Show me again</button>' : ''}</div>`;
   };
   show(`<div class="top"><h1>Crunching</h1><div class="stats"><span>Today <b class="num">${mins}</b> min</span><span>Streak <b class="num">${currentStreak(st)}</b></span></div></div>
     ${card('m1', 'Read a budget-vs-actual P&amp;L in seconds. Find the miss and its root cause.')}
@@ -120,13 +117,17 @@ function renderTrain() {
     <div class="card soon"><div class="card-h"><h2>Module 3</h2><span class="muted">coming soon</span></div></div>
     <div class="card soon"><div class="card-h"><h2>Module 4</h2><span class="muted">coming soon</span></div></div>`);
   $main.querySelectorAll('[data-start]').forEach((b) => { b.onclick = () => startSession(b.dataset.start); });
+  $main.querySelector('[data-guide]').onclick = () => startSession('m1', true);
 }
 
-function startSession(m) {
+function startSession(m, replayGuide = false) {
   const st = getState();
   const S = { sessionId: newId(), module: m, level: st.levels[m], startTs: Date.now(), records: [], i: 0 };
+  if (m === 'm1') S.stage = st.levels.m1;
   enterSession();
-  if (m === 'm1') m1Flash(S); else m2Question(S);
+  if (m === 'm2') m2Question(S);
+  else if (replayGuide || !st.m1SeenStages.includes(S.stage)) m1Guide(S);
+  else m1Flash(S);
 }
 
 // ------------------------------------------------------------------ P&L table
@@ -141,17 +142,27 @@ function varTxt(r) {
   if (r.kind === 'pct') { const b = Math.round(r.varBps); return `${b > 0 ? '+' : b < 0 ? '−' : ''}${Math.abs(b)}bps`; }
   return `${r.var >= 0 ? '+' : '−'}${Math.abs(r.var).toFixed(1)}`;
 }
-function plTable(ds, hl = new Set()) {
+// Stage-aware BvA table. hl: rows to highlight (reveal). markers: guided-scan badges [{n, key, col}].
+function plTable(ds, stage, hl = new Set(), markers = []) {
   const SUB = new Set(['grossProfit', 'totalOpex', 'opIncome']);
-  let h = '<div class="plwrap"><table class="pl"><thead><tr><th></th><th>Actual</th><th>Budget</th><th>Var $</th><th>Var %</th><th>PY</th></tr></thead><tbody>';
-  ds.bva.forEach((r, i) => {
+  const st = E.m1Stage(stage);
+  const view = E.m1StageView(ds, stage);
+  const mk = (key, col) => markers.filter((m) => m.key === key && m.col === col).map((m) => `<span class="mk">${m.n}</span>`).join('');
+  let h = `<div class="plwrap"><table class="pl s${stage}${st.color === 'tint' ? ' tint' : ''}"><thead><tr><th></th>`
+    + `${st.cols.map((c) => `<th>${E.COL_LABEL[c]}</th>`).join('')}</tr></thead><tbody>`;
+  view.forEach((r, i) => {
     const cls = [hl.has(r.key) ? 'hl' : '', SUB.has(r.key) ? 'sub' : ''].join(' ').trim();
-    const neg = (v) => (r.dir > 0 && r.kind !== 'months' && v != null && v < 0 ? ' class="bad"' : '');
-    const fav = r.fav > 0 ? ' class="good"' : r.fav < 0 ? ' class="bad"' : '';
-    h += `<tr${cls ? ` class="${cls}"` : ''}><th>${esc(r.label)}</th><td${neg(r.actual)}>${valTxt(r.kind, r.actual)}</td>`
-      + `<td${neg(r.budget)}>${valTxt(r.kind, r.budget)}</td><td${fav}>${varTxt(r)}</td>`
-      + `<td${fav}>${r.kind === 'usd' ? E.fmtSignedPct(r.varPct) : ''}</td><td class="py">${valTxt(r.kind, r.py)}</td></tr>`;
-    if (E.ROWS[i].dividerAfter) h += '<tr class="div"><td colspan="6"></td></tr>';
+    const neg = r.dir > 0 && r.kind !== 'months';
+    const tone = r.tone > 0 ? 'good' : r.tone < 0 ? 'bad' : st.color === 'full' ? '' : 'neu';
+    const cell = {
+      actual: () => `<td${neg && r.actual != null && r.actual < 0 ? ' class="bad"' : ''}>${mk(r.key, 'actual')}${valTxt(r.kind, r.actual)}</td>`,
+      budget: () => `<td${neg && r.budget != null && r.budget < 0 ? ' class="bad"' : ''}>${valTxt(r.kind, r.budget)}</td>`,
+      var: () => `<td class="v ${tone}">${mk(r.key, 'var')}${varTxt(r)}</td>`,
+      varPct: () => `<td class="v ${tone}">${mk(r.key, 'varPct')}${r.kind === 'usd' ? E.fmtSignedPct(r.varPct) : ''}</td>`,
+      py: () => `<td class="py">${valTxt(r.kind, r.py)}</td>`,
+    };
+    h += `<tr${cls ? ` class="${cls}"` : ''}><th>${mk(r.key, 'label')}${esc(r.label)}</th>${st.cols.map((c) => cell[c]()).join('')}</tr>`;
+    if (r.key === 'opMarginPct' && i < view.length - 1) h += `<tr class="div"><td colspan="${st.cols.length + 1}"></td></tr>`;
   });
   return h + '</tbody></table></div>';
 }
@@ -227,7 +238,8 @@ function askQuestion(header, q, limitMs, done, extraHTML = '') {
 }
 function record(S, q, ds, res, extra) {
   S.records.push({
-    ts: Date.now(), sessionId: S.sessionId, module: S.module, level: S.level,
+    ts: Date.now(), sessionId: S.sessionId, module: S.module, level: S.module === 'm1' ? null : S.level,
+    stage: S.module === 'm1' ? S.stage : null,
     template_or_qtype: extra.qtype, tag: q.tag, seed: ds.seed, archetype: ds.archetype,
     expected: q.answer, expectedUnit: q.expectedUnit, given: res.given, givenUnit: res.givenUnit,
     score: res.score, latencyMs: res.latencyMs, timedOut: res.timedOut,
@@ -235,25 +247,59 @@ function record(S, q, ds, res, extra) {
 }
 
 // ------------------------------------------------------------------ MODULE 1
+// Guided scan: one untimed example table with numbered markers (first time at a stage, or "Show me again").
+const GUIDE_SEED = 101;
+function guideExample(stage) {
+  // Deterministic example. From Stage 2 on, prefer one with a red cell so marker 4 shows.
+  let first = null;
+  for (let s = GUIDE_SEED, i = 0; i < 40; i++) {
+    const g = E.generateForStage(s, 'B2B', stage);
+    const markers = E.m1GuideMarkers(E.m1StageView(g.ds, stage), stage);
+    if (!first) first = { ds: g.ds, markers };
+    if (stage === 1 || markers.length === 4) return { ds: g.ds, markers };
+    s = g.ds.seed + 1;
+  }
+  return first;
+}
+function m1Guide(S) {
+  const st = E.m1Stage(S.stage);
+  const { ds, markers } = guideExample(S.stage);
+  show(`<div class="sbar"><button class="btn ghost sm" data-back>Back</button><span class="muted">${esc(lvlTag('m1', S.stage))}</span></div>
+    <h1>How to scan</h1>
+    <p class="muted" style="margin-top:0">Example table, no timer. Read every flash in this order.</p>
+    <div class="flash-h"><span>${E.ARCHETYPE_LABEL[ds.archetype]} · ${esc(ds.quarters[7].label)}</span></div>
+    ${plTable(ds, S.stage, new Set(), markers)}
+    <ol class="guide">${markers.map((m) => `<li><span class="mk">${m.n}</span><span>${esc(m.caption)}</span></li>`).join('')}</ol>
+    <p class="muted">${st.nq} questions per flash · ${st.flashMs / 1000}s to read the table · ${st.answerMs / 1000}s per question.</p>
+    <button class="btn" data-go>Got it, start</button>`);
+  $main.querySelector('[data-back]').onclick = () => setTab('train');
+  const go = () => {
+    const s2 = getState();
+    if (!s2.m1SeenStages.includes(S.stage)) { s2.m1SeenStages.push(S.stage); save(K.ST, s2); }
+    m1Flash(S);
+  };
+  $main.querySelector('[data-go]').onclick = go;
+  keyHandler = (e) => { if (e.key === 'Enter') go(); };
+}
 function m1Flash(S) {
-  const ds = E.safeGenerate(E.randomSeed(), randArch(), (m) => console.warn(m));
-  const qs = E.buildM1Questions(ds, ds.seed);
-  S.cur = { ds, qs, res: [] };
+  const st = E.m1Stage(S.stage);
+  const gen = (s, a) => E.safeGenerate(s, a, (m) => console.warn(m));
+  const { ds, questions } = E.generateForStage(E.randomSeed(), randArch(), S.stage, gen);
+  S.cur = { ds, qs: questions, res: [] };
   const A = ds.quarters[7];
-  show(`${sessionBar(`Flash ${S.i + 1}/${E.M1_FLASHES} · L${S.level}`)}
+  show(`${sessionBar(`Flash ${S.i + 1}/${E.M1_FLASHES} · Stage ${S.stage}`)}
     <div class="flash-h"><span>${E.ARCHETYPE_LABEL[ds.archetype]} · ${esc(A.label)}</span><span class="muted">Flash</span></div>
-    ${timerHTML()}${plTable(ds)}`);
-  runTimer($main, E.M1_FLASH_MS[S.level - 1], () => m1Ask(S, 0));
+    ${timerHTML()}${plTable(ds, S.stage)}`);
+  runTimer($main, st.flashMs, () => m1Ask(S, 0));
 }
 function m1Ask(S, k) {
   const { ds, qs } = S.cur;
   const q = qs[k];
-  const qq = { ...q, expectedUnit: q.expectedUnit };
-  const header = `${sessionBar(`Flash ${S.i + 1}/${E.M1_FLASHES} · Q${k + 1}/3`)}`;
-  askQuestion(header, qq, E.M1_ANSWER_MS, (res) => {
+  const header = `${sessionBar(`Flash ${S.i + 1}/${E.M1_FLASHES} · Q${k + 1}/${qs.length}`)}`;
+  askQuestion(header, q, E.m1Stage(S.stage).answerMs, (res) => {
     S.cur.res.push(res);
     record(S, q, ds, res, { qtype: q.qtype });
-    if (k < 2) m1Ask(S, k + 1); else m1Reveal(S);
+    if (k < qs.length - 1) m1Ask(S, k + 1); else m1Reveal(S);
   });
 }
 function m1AnswerTxt(q, given, givenUnit) {
@@ -264,7 +310,9 @@ function m1AnswerTxt(q, given, givenUnit) {
 function m1Reveal(S) {
   const { ds, qs, res } = S.cur;
   const hl = new Set(ds.anomalies.flatMap((a) => a.lines));
-  const names = ['Biggest miss', null, 'Root cause'];
+  const NAMES = { biggest_miss: 'Biggest miss', biggest_miss_top: 'Biggest $ miss', biggest_cost_miss: 'Biggest cost miss',
+    opinc_vs_plan: 'Operating income vs budget', opinc_driver: 'What drove the Operating Income miss', root_cause: 'Root cause' };
+  const names = qs.map((q) => NAMES[q.qtype]);
   const answers = qs.map((q, k) => {
     const r = res[k];
     const mark = r.timedOut ? '<span class="bad">time</span>' : r.score === 1 ? '<span class="good">✓</span>' : r.score > 0 ? '<span class="warn">½</span>' : '<span class="bad">✗</span>';
@@ -277,7 +325,7 @@ function m1Reveal(S) {
   const last = S.i + 1 >= E.M1_FLASHES;
   show(`${sessionBar(`Flash ${S.i + 1}/${E.M1_FLASHES} · Reveal`)}
     <div class="flash-h"><span>${E.ARCHETYPE_LABEL[ds.archetype]} · ${esc(ds.quarters[7].label)}</span><span class="muted num">seed ${ds.seed}</span></div>
-    ${plTable(ds, hl)}
+    ${plTable(ds, S.stage, hl)}
     <div class="diag">${ds.anomalies.map((a) => `<p>${esc(a.diagnostic)}</p>`).join('')}</div>
     ${answers}
     <button class="btn" data-next style="margin-top:14px">${last ? 'Finish session' : 'Next flash'}</button>`);
@@ -328,12 +376,12 @@ function commitSession(S) {
   const st = getState();
   const m = S.module, lvl = S.level;
   const win = windowFor(qs, m, lvl, st.levelSince[m]);
-  const g = E.evaluateGate(win, limitFor(m, lvl));
-  const newLevel = E.nextLevel(lvl, g.status);
+  const g = gateFor(m, win, lvl);
+  const newLevel = m === 'm1' ? E.nextStage(lvl, g.status) : E.nextLevel(lvl, g.status);
   if (g.status === 'Drill' || g.status === 'Advance') { st.levels[m] = newLevel; st.levelSince[m] = now + 1; }
   const scores = S.records.map((r) => r.score);
   const lats = S.records.map((r) => r.latencyMs);
-  const sess = { sessionId: S.sessionId, ts: now, module: m, level: lvl, n: S.records.length,
+  const sess = { sessionId: S.sessionId, ts: now, module: m, level: m === 'm1' ? null : lvl, stage: m === 'm1' ? lvl : null, n: S.records.length,
     avgScore: E.mean(scores), medianLatencyMs: E.median(lats), gateResult: g.status };
   const sessions = load(K.S, []);
   sessions.push(sess);
@@ -349,14 +397,19 @@ function finishSession(S) {
   clearActive();
   const { sess, g, newLevel } = commitSession(S);
   const lim = limitFor(S.module, S.level);
+  const m1 = S.module === 'm1';
+  const unit = m1 ? 'Stage' : 'Level';
+  const list = (a) => (a.length <= 1 ? a.join('') : `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}`);
   const msg = {
-    Calibrating: `Calibrating: ${g.n}/${E.GATE.window} questions in the level window.`,
-    Advance: `Advance: level ${S.level} → ${newLevel}. Window reset.`,
-    Drill: `Drill: accuracy under 60%. Level ${S.level} → ${newLevel}. Window reset.`,
-    Hold: `Hold: advance needs ≥ 85% accuracy and median ≤ ${secs(lim * E.GATE.latencyFrac)} over the last 20 (now ${pct0(g.accuracy)}, ${secs(g.medianMs)}).`,
+    Calibrating: `Calibrating: ${g.n}/${E.GATE.window} questions in the ${unit.toLowerCase()} window.`,
+    Advance: m1 && newLevel !== S.level ? `Next: ${E.m1Stage(newLevel).name}, now you'll also see ${list(E.m1StageAdds(newLevel))}.`
+      : `Advance: ${unit.toLowerCase()} ${S.level} → ${newLevel}. Window reset.`,
+    Drill: `Drill: accuracy under 60%. ${unit} ${S.level} → ${newLevel}. Window reset.`,
+    Hold: m1 ? `Hold: advance needs ≥ 85% accuracy over the last 20 (now ${pct0(g.accuracy)}).`
+      : `Hold: advance needs ≥ 85% accuracy and median ≤ ${secs(lim * E.GATE.latencyFrac)} over the last 20 (now ${pct0(g.accuracy)}, ${secs(g.medianMs)}).`,
   }[g.status];
   show(`<h1>Session complete</h1>
-    <div class="card"><div class="card-h"><h2>${MODULE_NAME[S.module]}</h2><span class="lvl">L${S.level}</span></div>
+    <div class="card"><div class="card-h"><h2>${MODULE_NAME[S.module]}</h2><span class="lvl">${esc(lvlTag(S.module, S.level))}</span></div>
       <div class="kv" style="margin-top:12px">
         <span>Questions</span><b>${sess.n}</b>
         <span>Accuracy</span><b>${pct0(sess.avgScore)}</b>
@@ -375,8 +428,9 @@ function renderProgress() {
   const modTable = (m) => {
     const rows = sessions.filter((s) => s.module === m).slice(-10).reverse();
     if (!rows.length) return '<div class="empty">No sessions yet.</div>';
-    return `<table class="tbl"><thead><tr><th>Date</th><th>Lvl</th><th>Acc</th><th>Median</th><th>Gate</th></tr></thead><tbody>${rows.map((s) => `
-      <tr><td>${localDate(s.ts).slice(5)}</td><td>L${s.level}</td><td>${pct0(s.avgScore)}</td><td>${secs(s.medianLatencyMs)}</td>
+    const lv = (s) => (m === 'm2' ? `L${s.level}` : s.stage != null ? `S${s.stage}` : `<span class="muted">L${s.level} (old)</span>`);
+    return `<table class="tbl"><thead><tr><th>Date</th><th>${m === 'm1' ? 'Stage' : 'Lvl'}</th><th>Acc</th><th>Median</th><th>Gate</th></tr></thead><tbody>${rows.map((s) => `
+      <tr><td>${localDate(s.ts).slice(5)}</td><td>${lv(s)}</td><td>${pct0(s.avgScore)}</td><td>${secs(s.medianLatencyMs)}</td>
       <td class="l"><span class="badge b-${esc(s.gateResult)}">${esc(s.gateResult)}</span></td></tr>`).join('')}</tbody></table>`;
   };
   const byTag = {};
@@ -394,9 +448,9 @@ function renderProgress() {
 }
 
 // ------------------------------------------------------------------ CSV
-const Q_COLS = ['ts', 'sessionId', 'module', 'level', 'template_or_qtype', 'tag', 'seed', 'archetype', 'expected', 'expectedUnit', 'given', 'givenUnit', 'score', 'latencyMs', 'timedOut'];
-const S_COLS = ['sessionId', 'ts', 'module', 'level', 'n', 'avgScore', 'medianLatencyMs', 'gateResult'];
-const NUM_COLS = new Set(['ts', 'level', 'seed', 'score', 'latencyMs', 'n', 'avgScore', 'medianLatencyMs']);
+const Q_COLS = ['ts', 'sessionId', 'module', 'level', 'template_or_qtype', 'tag', 'seed', 'archetype', 'expected', 'expectedUnit', 'given', 'givenUnit', 'score', 'latencyMs', 'timedOut', 'stage'];
+const S_COLS = ['sessionId', 'ts', 'module', 'level', 'n', 'avgScore', 'medianLatencyMs', 'gateResult', 'stage'];
+const NUM_COLS = new Set(['ts', 'level', 'seed', 'score', 'latencyMs', 'n', 'avgScore', 'medianLatencyMs', 'stage']);
 function csvCell(v) {
   if (v == null) return '';
   const s = String(v);
@@ -447,6 +501,7 @@ function importCSV(text) {
   for (const r of rows.slice(1)) {
     const o = {};
     head.forEach((h, i) => { o[h] = coerce(h, r[i] ?? ''); });
+    if (o.stage === undefined) o.stage = null; // CSVs from v1.1.x have no stage column
     const k = `${o.ts}|${o.sessionId}`;
     if (o.ts == null || !o.sessionId) continue;
     if (seen.has(k)) { dup++; continue; }
